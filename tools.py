@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 import csv
 import dataclasses
@@ -849,7 +850,9 @@ class ToolSuite:
           f"error: {full} is not a recognized PNG/JPEG/GIF/WEBP image"
           f" ({len(data)} bytes)."
       )
-    out_mime, b64, (w, h) = encode_image_bytes(data, max_dim=max_dim)
+    out_mime, b64, (w, h) = await asyncio.to_thread(
+        encode_image_bytes, data, max_dim
+    )
     self.pending_images.append(
         PendingImage(label=f"Image {full} ({w}x{h})", mime=out_mime, b64=b64)
     )
@@ -881,12 +884,16 @@ class ToolSuite:
 
     # Try serve-side in-memory rendering first (zero container files, works on
     # any container image for PDFs up to 10 MB).
-    res = await self.session.request("read_file", path=full)
+    res = await self.session.read_result(full)
     if not res.get("ok"):
       return f"error: could not read {full}: {res.get('error')}"
     if not res.get("truncated"):
       pdf_bytes = base64.b64decode(res.get("content_b64") or "")
-      return self._render_pdf_bytes(full, pdf_bytes, pages, eff_dpi, crop_box)
+      note_text, imgs = await asyncio.to_thread(
+          self._render_pdf_bytes, full, pdf_bytes, pages, eff_dpi, crop_box
+      )
+      self.pending_images.extend(imgs)
+      return note_text
 
     # Fallback for PDFs > 10 MB: render single page(s) inside task container to
     # /tmp/.ple_vis/ and pull PNG back via read_file.
@@ -901,14 +908,18 @@ class ToolSuite:
       pages: str,
       dpi: int,
       crop_box: tuple[float, float, float, float] | None,
-  ) -> str:
+  ) -> tuple[str, list[PendingImage]]:
     """Renders PDF bytes in memory using PyMuPDF inside the serve container."""
-    notes = []
+    notes: list[str] = []
+    imgs: list[PendingImage] = []
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
       total = len(doc)
       indices = parse_page_spec(pages, total)
       if not indices:
-        return f"error: no valid pages in {pages!r} for {full} ({total} pages)"
+        return (
+            f"error: no valid pages in {pages!r} for {full} ({total} pages)",
+            [],
+        )
       notes.append(
           f"PDF {full}: {total} total page(s); rendering"
           f" {[i + 1 for i in indices]} at {dpi} DPI"
@@ -936,9 +947,7 @@ class ToolSuite:
             + (f" crop={crop_box}" if crop_box else "")
             + f" ({w}x{h})"
         )
-        self.pending_images.append(
-            PendingImage(label=label, mime=out_mime, b64=b64)
-        )
+        imgs.append(PendingImage(label=label, mime=out_mime, b64=b64))
         extracted = (
             page.get_text("text", clip=clip_rect)
             if clip_rect
@@ -948,7 +957,7 @@ class ToolSuite:
           notes.append(f"--- Page {idx + 1} text ---\n{extracted[:1800]}")
         else:
           notes.append(f"--- Page {idx + 1} text --- (no embedded text; raster)")
-    return "\n".join(notes)
+    return "\n".join(notes), imgs
 
   async def _render_large_pdf_in_container(
       self,
@@ -957,7 +966,7 @@ class ToolSuite:
       dpi: int,
       crop_box: tuple[float, float, float, float] | None,
   ) -> str:
-    """Fallback renderer for PDFs >10 MB using container-side pdftoppm/fitz."""
+    """Fallback renderer for PDFs >10 MB using container-side pdftoppm."""
     first_page = 1
     m = re.search(r"\d+", str(pages or "1"))
     if m:
@@ -982,17 +991,21 @@ class ToolSuite:
     if not png_paths:
       return f"error: no PNG generated for page {first_page} of {full}"
     raw = await self.session.read_file(png_paths[0])
-    if crop_box:
-      with Image.open(io.BytesIO(raw)) as img:
-        w, h = img.size
-        x0, y0, x1, y1 = crop_box
-        cropped = img.crop(
-            (int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h))
-        )
-        buf = io.BytesIO()
-        cropped.save(buf, format="PNG")
-        raw = buf.getvalue()
-    out_mime, b64, (w, h) = encode_image_bytes(raw, max_dim=1800)
+
+    def _crop_and_encode(data: bytes) -> tuple[str, str, tuple[int, int]]:
+      if crop_box:
+        with Image.open(io.BytesIO(data)) as img:
+          w, h = img.size
+          x0, y0, x1, y1 = crop_box
+          cropped = img.crop(
+              (int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h))
+          )
+          buf = io.BytesIO()
+          cropped.save(buf, format="PNG")
+          data = buf.getvalue()
+      return encode_image_bytes(data, max_dim=1800)
+
+    out_mime, b64, (w, h) = await asyncio.to_thread(_crop_and_encode, raw)
     self.pending_images.append(
         PendingImage(
             label=f"{full} page {first_page} ({w}x{h})",
@@ -1060,7 +1073,7 @@ class ToolSuite:
       )
     if size <= 10_000_000:
       data = await self.session.read_file(full)
-      report = audit_bytes(full, data)
+      report = await asyncio.to_thread(audit_bytes, full, data)
       return f"Audit {full} ({size} bytes):\n" + "\n".join(report)
     return (
         f"Audit {full}: regular file, {size / (1 << 20):.2f} MiB (>10 MB;"
