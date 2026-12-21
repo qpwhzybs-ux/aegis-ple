@@ -147,7 +147,24 @@ def format_recon(data: dict[str, Any]) -> str:
         "- File types: " + ", ".join(f"{k}: {v}" for k, v in top_exts)
     )
   if pkgs:
-    lines.append(f"- Installed Python packages: {', '.join(pkgs)}")
+    lines.append(
+        "- Task-container Python packages (run directly via `bash` with zero"
+        f" staging): {', '.join(pkgs)}"
+    )
+    serve_only = [
+        p for p in ("ifcopenshell", "ortools", "pulp", "pint", "shapely", "ezdxf", "pymupdf", "openpyxl")
+        if p not in pkgs and not (p == "pymupdf" and "fitz" in pkgs)
+    ]
+    if serve_only:
+      lines.append(
+          "- Missing in task container (use `serve_python` with `input_paths`/"
+          f"`output_files` for these): {', '.join(serve_only)}, formualizer, wolfxl, aegis_eng"
+      )
+  else:
+    lines.append(
+        "- Task container has stdlib Python only (use `serve_python` with"
+        " `input_paths`/`output_files` for numpy/scipy/openpyxl/ifcopenshell/shapely/pymupdf/ortools/aegis_eng)"
+    )
   if bins:
     lines.append(f"- Installed CLI tools: {', '.join(bins)}")
   if py_helpers:

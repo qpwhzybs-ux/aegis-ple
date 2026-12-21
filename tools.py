@@ -339,6 +339,8 @@ def audit_bytes(
 
   if ext == ".zip" and depth < 2:
     try:
+      repacked_members: dict[str, bytes] = {}
+      parity_members: dict[str, bytes] = {}
       with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
         bad = zf.testzip()
         if bad is not None:
@@ -351,15 +353,51 @@ def audit_bytes(
           elif zi.file_size <= 8 * (1 << 20):
             inner_ext = posixpath.splitext(zi.filename)[1].lower()
             if inner_ext in (
-                ".xlsx", ".docx", ".pdf", ".json", ".csv", ".py", ".ifc", ".dxf"
+                ".xlsx", ".docx", ".pdf", ".json", ".csv", ".py", ".ifc", ".dxf", ".md", ".txt"
             ):
-              sub_lines, _, _ = audit_bytes(
-                  zi.filename, zf.read(zi), depth=depth + 1
+              raw_member = zf.read(zi)
+              sub_lines, sub_updated, sub_png = audit_bytes(
+                  zi.filename,
+                  raw_member,
+                  recalc_xlsx=recalc_xlsx and inner_ext == ".xlsx",
+                  ifc_clearance_m=ifc_clearance_m,
+                  render_ifc=render_ifc and inner_ext == ".ifc",
+                  depth=depth + 1,
               )
+              if sub_updated is not None and inner_ext == ".xlsx":
+                repacked_members[zi.filename] = sub_updated
+                raw_member = sub_updated
+              if sub_png is not None and png_bytes is None:
+                png_bytes = sub_png
+              if inner_ext in (".xlsx", ".docx", ".pdf", ".json", ".csv", ".md", ".txt"):
+                parity_members[zi.filename] = raw_member
               for line in sub_lines:
                 info.append(f"  [{zi.filename}] {line}")
         if len(infos) > 60:
           info.append(f"  ... ({len(infos) - 60} more zip entries)")
+        if repacked_members:
+          zbuf = io.BytesIO()
+          with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for zi in zf.infolist():
+              if zi.is_dir():
+                zout.writestr(zi, b"")
+              elif zi.filename in repacked_members:
+                zout.writestr(zi.filename, repacked_members[zi.filename])
+              else:
+                zout.writestr(zi, zf.read(zi))
+          updated_bytes = zbuf.getvalue()
+          info.append(
+              f"ZIP REPACKED: updated {len(repacked_members)} inner .xlsx"
+              " file(s) with Rust-evaluated cached formula values."
+          )
+      if len(parity_members) >= 2:
+        parity = aegis_eng.audit_numerical_parity(parity_members)
+        if parity["mismatches"]:
+          issues.append(
+              f"WARN: inner ZIP cross-file parity found"
+              f" {len(parity['mismatches'])} discrepancy(ies): "
+              + "; ".join(parity["mismatches"][:6])
+          )
     except zipfile.BadZipFile as exc:
       issues.append(f"FAIL: invalid zip archive ({exc})")
 
@@ -1603,6 +1641,17 @@ class ToolSuite:
           f" copied to the task container: {uncopied[:8]}. Pass"
           ' `output_files={"scratch_file": "container/dest/path"}` to persist'
           " deliverables!"
+      )
+    if (
+        rc != 0
+        and ("FileNotFoundError" in output or "No such file" in output or "no such file" in output)
+        and ("/filesystem" in code or "/app" in code or not staged)
+    ):
+      header += (
+          "\nHINT: `serve_python` runs inside the separate serve container"
+          " (it cannot see `/filesystem` or `/app` directly). Run Python via"
+          " `bash` when packages are installed in the task container, OR pass"
+          " the file paths in `input_paths=[...]` and read them from `.`!"
       )
     if attached_imgs:
       header += f"\nAttached {attached_imgs} verification image(s)."
