@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Phase 4 independent fresh-context Licensed-Reviewer Verifier."""
+"""Phase 4 physically blinded fresh-context Adversarial PE Reviewer."""
 
 from __future__ import annotations
 
@@ -25,13 +25,19 @@ import taskbridge
 import tools as tools_mod
 
 PASS_RE = re.compile(r"^[\s*_`\"'.-]*PASS[\s*_`\"'.!-]*$", re.IGNORECASE)
+BLOCKER_RE = re.compile(r"\[BLOCKER\]", re.IGNORECASE)
 MAX_VERIFY_TURNS = 24
 
 
 def is_pass(verdict: str) -> bool:
-  """Returns True when the verifier explicitly passed or returned empty."""
+  """Returns True when the reviewer explicitly passed or returned empty."""
   cleaned = (verdict or "").strip()
   return not cleaned or bool(PASS_RE.fullmatch(cleaned))
+
+
+def has_blocker(verdict: str) -> bool:
+  """Returns True when the reviewer flagged at least one `[BLOCKER]` defect."""
+  return bool(BLOCKER_RE.search(verdict or ""))
 
 
 async def run_verification(
@@ -40,29 +46,23 @@ async def run_verification(
     *,
     worker_summary: str,
     recon_summary: str,
+    mcp_directory: str = "",
+    disk_manifest: str = "",
+    contract_status: str = "",
+    blind: bool = True,
     round_num: int,
     reserve_sec: float,
     client: openai.AsyncOpenAI | None = None,
     effort_cfg: str = "auto",
-    max_output_tokens: int = 32000,
-    compact_at_tokens: int = 220000,
+    max_output_tokens: int = 65536,
+    compact_at_tokens: int = 620000,
+    max_active_images: int = 18,
+    use_native_gemini: bool = True,
 ) -> tuple[bool, str, llm.UsageTotals]:
-  """Runs a clean-context read-only review of the engineer's deliverables.
+  """Runs a clean-context read-only review of deliverables on disk.
 
-  Args:
-    session: Active task session.
-    suite: Shared `ToolSuite` (dispatched in `read_only=True` mode).
-    worker_summary: Lead Engineer's summary of what it produced.
-    recon_summary: Phase 0 recon report, if available.
-    round_num: 1-based verification round number.
-    reserve_sec: Seconds to hold back before task deadline.
-    client: Optional shared AsyncOpenAI client (for testing).
-    effort_cfg: Reasoning effort configuration string.
-    max_output_tokens: Output token ceiling.
-    compact_at_tokens: Compaction trigger threshold.
-
-  Returns:
-    Tuple of `(passed, verdict_text, usage_totals)`.
+  When `blind=True` (default), `worker_summary` is physically withheld so the
+  reviewing PE cannot be anchored by worker rationalizations.
   """
   runner = llm.ConversationRunner(
       session,
@@ -71,40 +71,52 @@ async def run_verification(
       effort_cfg=effort_cfg,
       max_output_tokens=max_output_tokens,
       compact_at_tokens=compact_at_tokens,
+      max_active_images=max_active_images,
+      use_native_gemini=use_native_gemini,
       read_only=True,
       phase_name=f"verifier-{round_num}",
   )
   parts = [
+      f"Working directory: `{session.workdir}` (Audit Round {round_num}).",
       f"## Original Engineering Task\n{session.instruction}",
   ]
+  if mcp_directory:
+    parts.append(mcp_directory)
   if recon_summary:
     parts.append(recon_summary)
+  if disk_manifest:
+    parts.append(disk_manifest)
+  if contract_status:
+    parts.append(contract_status)
+  if not blind and worker_summary:
+    parts.append(
+        f"## Lead Engineer's Summary (unblinded mode — verify independently)\n"
+        f"{worker_summary}"
+    )
   parts.append(
-      f"## Lead Engineer's Summary (Round {round_num} — verify independently on"
-      f" disk)\n{worker_summary or '(empty summary)'}"
-  )
-  parts.append(
-      "Begin your independent read-only audit now. Check every deliverable path"
-      " with `audit_deliverable`, verify governing revisions, recompute key"
-      " numbers & hard constraints (`G = 1`), and inspect visual drawings or"
-      " MCP state as applicable. Reply `PASS` if everything holds, otherwise"
-      " list concrete `[BLOCKER]` / `[MAJOR]` defects."
+      "Begin your independent, refute-by-default read-only audit now. Inspect"
+      " every deliverable on disk with `audit_deliverable` (including"
+      " `parity_paths` across companion files and `render_ifc=true` for `.ifc`),"
+      " check governing revisions and read-only MCP state, independently"
+      " recompute key physical checks in `serve_python`, and visually inspect"
+      " rendered pages/plots. Reply `PASS` if everything holds, otherwise list"
+      " concrete `[BLOCKER]` / `[MAJOR]` defects."
   )
   runner.messages = [
-      {
-          "role": "system",
-          "content": prompts.VERIFIER_SYSTEM.format(workdir=session.workdir),
-      },
+      {"role": "system", "content": prompts.VERIFIER_SYSTEM},
       {"role": "user", "content": "\n\n".join(parts)},
   ]
-  verdict = await runner.run_loop(
-      reserve_sec=reserve_sec,
-      max_turns=MAX_VERIFY_TURNS,
-      update_final=False,
-  )
+  try:
+    verdict = await runner.run_loop(
+        reserve_sec=reserve_sec,
+        max_turns=MAX_VERIFY_TURNS,
+        update_final=False,
+    )
+  finally:
+    await runner.close()
   passed = is_pass(verdict)
   await session.log(
-      f"verifier-{round_num}: passed={passed} ({runner.usage_totals.summary()})"
-      f" | preview={verdict[:300]!r}"
+      f"verifier-{round_num}: passed={passed} blind={blind}"
+      f" ({runner.usage_totals.summary()}) | preview={verdict[:300]!r}"
   )
   return passed, verdict, runner.usage_totals

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Container, MCP, multimodal visual inspection, and deliverable audit tools."""
+"""Container, serve-side engineering, MCP, multimodal, and audit tools."""
 
 from __future__ import annotations
 
@@ -23,25 +23,33 @@ import csv
 import dataclasses
 import io
 import json
+import os
+import pathlib
 import posixpath
 import re
 import shlex
+import subprocess
+import sys
+import tempfile
 import zipfile
 from typing import Any
 
+import aegis_eng
 import docx
-import openpyxl
-from PIL import Image
+import pdfplumber
+from PIL import Image, ImageDraw
 import pymupdf
 import taskbridge
 
-TOOL_RESULT_CHARS = 30_000
-DIRECT_MCP_CHARS = 30_000
-MAX_DIRECT_MCP_TOOLS = 40
+TOOL_RESULT_CHARS = 24_000
+OFFLOAD_TRIGGER_CHARS = 12_000
+OFFLOAD_HEAD_LINES = 80
+OFFLOAD_TAIL_LINES = 60
 MAX_TOOLS = 128
 MAX_RENDER_PAGES = 4
 MAX_IMAGE_BYTES = 1_500_000
 MAX_DELIVERABLE_BYTES = 95 * (1 << 20)
+SERVE_ROOT = str(pathlib.Path(__file__).resolve().parent)
 
 IMAGE_MAGIC = {
     b"\x89PNG": "image/png",
@@ -49,17 +57,6 @@ IMAGE_MAGIC = {
     b"GIF8": "image/gif",
     b"RIFF": "image/webp",
 }
-
-EXCEL_ERRORS = frozenset({
-    "#REF!",
-    "#DIV/0!",
-    "#VALUE!",
-    "#NAME?",
-    "#N/A",
-    "#NUM!",
-    "#NULL!",
-    "#GETTING_DATA",
-})
 
 PLACEHOLDER_RE = re.compile(
     r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b|\[INSERT[^\]]*\]", re.IGNORECASE
@@ -72,6 +69,10 @@ MUTATING_MCP_RE = re.compile(
     re.IGNORECASE,
 )
 
+GRID_CELL_RE = re.compile(
+    r"^\s*([A-D])([1-4])(?:\s*[-:]\s*([A-D])([1-4]))?\s*$", re.IGNORECASE
+)
+
 
 @dataclasses.dataclass
 class PendingImage:
@@ -80,6 +81,7 @@ class PendingImage:
   label: str
   mime: str
   b64: str
+  resolution: str = "MEDIUM"  # LOW | MEDIUM | HIGH
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -91,6 +93,25 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
       f"{text[:head]}\n[... {len(text) - limit} characters cut ...]\n"
       f"{text[-(limit - head):]}"
   )
+
+
+def head_tail_preview(text: str, obs_path: str | None = None) -> str:
+  """Returns deterministic head+tail preview preserving filenames & tracebacks."""
+  lines = text.splitlines()
+  total_lines = len(lines)
+  total_bytes = len(text.encode("utf-8", "replace"))
+  if total_lines > OFFLOAD_HEAD_LINES + OFFLOAD_TAIL_LINES + 10:
+    kept_head = "\n".join(lines[:OFFLOAD_HEAD_LINES])
+    kept_tail = "\n".join(lines[-OFFLOAD_TAIL_LINES:])
+    skipped = total_lines - OFFLOAD_HEAD_LINES - OFFLOAD_TAIL_LINES
+    loc = f" Full output saved to `{obs_path}` (inspect with `read_file` or `rg`)." if obs_path else ""
+    body = (
+        f"{kept_head}\n\n[... {skipped} middle lines omitted ({total_lines}"
+        f" total lines, {total_bytes:,} bytes).{loc} ...]\n\n{kept_tail}"
+    )
+    return clip(body, TOOL_RESULT_CHARS)
+  loc = f"\n[Full output ({total_bytes:,} bytes) saved to `{obs_path}`]" if obs_path else ""
+  return clip(text, OFFLOAD_TRIGGER_CHARS) + loc
 
 
 def tool_def(
@@ -149,18 +170,64 @@ def parse_page_spec(spec: str, page_count: int) -> list[int]:
   return unique[:MAX_RENDER_PAGES]
 
 
+def parse_grid_cell(cell_spec: str) -> tuple[float, float, float, float] | None:
+  """Converts a 4x4 alphanumeric grid cell like 'C3' or 'B2-D4' to normalized bbox.
+
+  Columns A-D span X in [0, 1] (0.25 each); rows 1-4 span Y in [0, 1] (0.25
+  each). Adds a 3% overlap margin on each interior edge so callouts straddling a
+  grid line are never sliced off.
+  """
+  m = GRID_CELL_RE.match(cell_spec or "")
+  if not m:
+    return None
+  cols = {"A": 0, "B": 1, "C": 2, "D": 3}
+  c1 = cols[m.group(1).upper()]
+  r1 = int(m.group(2)) - 1
+  c2 = cols[m.group(3).upper()] if m.group(3) else c1
+  r2 = (int(m.group(4)) - 1) if m.group(4) else r1
+  if c1 > c2:
+    c1, c2 = c2, c1
+  if r1 > r2:
+    r1, r2 = r2, r1
+  pad = 0.03
+  return (
+      max(0.0, c1 * 0.25 - pad),
+      max(0.0, r1 * 0.25 - pad),
+      min(1.0, (c2 + 1) * 0.25 + pad),
+      min(1.0, (r2 + 1) * 0.25 + pad),
+  )
+
+
+def overlay_4x4_grid(img_bytes: bytes) -> bytes:
+  """Draws a crisp 4x4 alphanumeric coordinate grid (A1-D4) onto a rendered PNG."""
+  with Image.open(io.BytesIO(img_bytes)) as im:
+    rgb = im.convert("RGB")
+    w, h = rgb.size
+    draw = ImageDraw.Draw(rgb)
+    cols = ("A", "B", "C", "D")
+    line_color = (220, 40, 40)
+    bg_color = (255, 255, 235)
+    for i in range(1, 4):
+      x = int(round(w * i / 4.0))
+      y = int(round(h * i / 4.0))
+      draw.line([(x, 0), (x, h)], fill=line_color, width=2)
+      draw.line([(0, y), (w, y)], fill=line_color, width=2)
+    for ci, col in enumerate(cols):
+      for ri in range(4):
+        lx = int(round(w * (ci * 0.25) + 6))
+        ly = int(round(h * (ri * 0.25) + 6))
+        tag = f"{col}{ri + 1}"
+        draw.rectangle([lx - 2, ly - 2, lx + 24, ly + 15], fill=bg_color, outline=line_color)
+        draw.text((lx + 2, ly + 1), tag, fill=line_color)
+    buf = io.BytesIO()
+    rgb.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
 def encode_image_bytes(
     raw: bytes, max_dim: int = 1536
 ) -> tuple[str, str, tuple[int, int]]:
-  """Downscales and compresses raw image bytes to fit within `max_dim` and size cap.
-
-  Args:
-    raw: Raw image file bytes.
-    max_dim: Maximum width or height in pixels.
-
-  Returns:
-    Tuple of `(mime_type, base64_data, (width, height))`.
-  """
+  """Downscales and compresses raw image bytes to fit within `max_dim` and size cap."""
   max_dim = max(256, min(int(max_dim), 2560))
   with Image.open(io.BytesIO(raw)) as img:
     if img.mode not in ("RGB", "RGBA", "L"):
@@ -189,14 +256,82 @@ def encode_image_bytes(
   return mime, base64.b64encode(out).decode("ascii"), (w, h)
 
 
-def audit_bytes(filename: str, data: bytes, depth: int = 0) -> list[str]:
-  """Runs deterministic format-specific integrity and quality checks on bytes."""
+def index_pdf_bytes(filename: str, pdf_bytes: bytes) -> str:
+  """Zero-vision-token vector, title-block, and schedule table PDF indexer."""
+  lines: list[str] = []
+  with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+    total = len(doc)
+    lines.append(f"PDF Index `{filename}`: {total} page(s)")
+    for idx in range(min(total, 40)):
+      page = doc[idx]
+      r = page.rect
+      w_in, h_in = r.width / 72.0, r.height / 72.0
+      n_draw = len(page.get_drawings())
+      n_img = len(page.get_images())
+      full_txt = page.get_text("text").strip()
+      kind = "VECTOR" if (n_draw > 20 or len(full_txt) > 80) else ("RASTER/SCANNED" if n_img > 0 else "MINIMAL")
+      # Bottom-right title-block ROI (standard engineering drawing corner)
+      tb_rect = pymupdf.Rect(
+          r.x0 + 0.62 * r.width,
+          r.y0 + 0.72 * r.height,
+          r.x1,
+          r.y1,
+      )
+      tb_text = re.sub(r"\s+", " ", page.get_text("text", clip=tb_rect).strip())
+      head_text = re.sub(r"\s+", " ", full_txt[:140]) if not tb_text else ""
+      snippet = tb_text[:200] if tb_text else head_text
+      lines.append(
+          f"  Page {idx + 1:2d}: {w_in:.1f}\"x{h_in:.1f}\" | {kind}"
+          f" (vec={n_draw}, imgs={n_img}, chars={len(full_txt)})"
+          + (f" | title_block={snippet!r}" if snippet else "")
+      )
+    if total > 40:
+      lines.append(f"  ... ({total - 40} more pages)")
+
+  # Extract schedule table previews with pdfplumber on first 12 pages
+  try:
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdoc:
+      tbl_notes: list[str] = []
+      for idx, ppage in enumerate(pdoc.pages[:12]):
+        tables = ppage.extract_tables() or []
+        for ti, tbl in enumerate(tables[:3]):
+          if not tbl:
+            continue
+          hdr = [str(c or "").strip().replace("\n", " ")[:32] for c in tbl[0][:8]]
+          tbl_notes.append(
+              f"  Page {idx + 1} Table {ti + 1}: {len(tbl)} rows x"
+              f" {len(tbl[0])} cols | header={hdr}"
+          )
+      if tbl_notes:
+        lines.append("Detected schedule tables:")
+        lines.extend(tbl_notes[:18])
+  except Exception:  # pylint: disable=broad-exception-caught
+    pass
+  return "\n".join(lines)
+
+
+def audit_bytes(
+    filename: str,
+    data: bytes,
+    depth: int = 0,
+    *,
+    recalc_xlsx: bool = False,
+    ifc_clearance_m: float = 0.0,
+    render_ifc: bool = False,
+) -> tuple[list[str], bytes | None, bytes | None]:
+  """Runs deterministic format-specific integrity & engineering checks on bytes.
+
+  Returns:
+    Tuple of `(report_lines, updated_xlsx_bytes_or_None, rendered_png_or_None)`.
+  """
   issues: list[str] = []
   info: list[str] = []
+  updated_bytes: bytes | None = None
+  png_bytes: bytes | None = None
   ext = posixpath.splitext(filename)[1].lower()
   size = len(data)
   if size == 0:
-    return [f"FAIL: {filename} is empty (0 bytes)"]
+    return [f"FAIL: {filename} is empty (0 bytes)"], None, None
   if size > MAX_DELIVERABLE_BYTES:
     issues.append(
         f"FAIL: {filename} is {size / (1 << 20):.1f} MiB (exceeds 95 MiB limit)"
@@ -218,8 +353,10 @@ def audit_bytes(filename: str, data: bytes, depth: int = 0) -> list[str]:
             if inner_ext in (
                 ".xlsx", ".docx", ".pdf", ".json", ".csv", ".py", ".ifc", ".dxf"
             ):
-              sub = audit_bytes(zi.filename, zf.read(zi), depth=depth + 1)
-              for line in sub:
+              sub_lines, _, _ = audit_bytes(
+                  zi.filename, zf.read(zi), depth=depth + 1
+              )
+              for line in sub_lines:
                 info.append(f"  [{zi.filename}] {line}")
         if len(infos) > 60:
           info.append(f"  ... ({len(infos) - 60} more zip entries)")
@@ -227,47 +364,12 @@ def audit_bytes(filename: str, data: bytes, depth: int = 0) -> list[str]:
       issues.append(f"FAIL: invalid zip archive ({exc})")
 
   elif ext == ".xlsx":
-    try:
-      wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False)
-      wb_v = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
-      sheet_summaries = []
-      err_cells: list[str] = []
-      uncached = 0
-      formula_count = 0
-      for sname in wb_f.sheetnames:
-        ws_f, ws_v = wb_f[sname], wb_v[sname]
-        sheet_summaries.append(f"{sname}({ws_f.max_row}x{ws_f.max_column})")
-        for row_f, row_v in zip(
-            ws_f.iter_rows(values_only=False), ws_v.iter_rows(values_only=True)
-        ):
-          for cell_f, val_v in zip(row_f, row_v):
-            val_f = cell_f.value
-            if isinstance(val_f, str) and val_f.startswith("="):
-              formula_count += 1
-              if val_v is None:
-                uncached += 1
-            for val in (val_f, val_v):
-              if isinstance(val, str) and val.strip() in EXCEL_ERRORS:
-                err_cells.append(f"{sname}!{cell_f.coordinate}={val.strip()}")
-      info.append(
-          f"XLSX OK: {len(wb_f.sheetnames)} sheet(s): "
-          + ", ".join(sheet_summaries)
-          + f" | formulas={formula_count}"
-      )
-      if err_cells:
-        issues.append(
-            f"FAIL: Excel formula errors ({len(err_cells)}): "
-            + ", ".join(err_cells[:20])
-        )
-      if uncached > 0:
-        issues.append(
-            f"WARN: {uncached}/{formula_count} formula cell(s) have no cached"
-            " evaluated value (`data_only=True` sees None); recalculate with"
-            " LibreOffice (`libreoffice --headless --convert-to xlsx`) or"
-            " ensure cached values are saved."
-        )
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-      issues.append(f"FAIL: invalid xlsx ({exc})")
+    res = aegis_eng.recalc_and_audit_xlsx_bytes(data, recalculate=recalc_xlsx)
+    if recalc_xlsx and res.get("updated_bytes") and res["updated_bytes"] != data:
+      updated_bytes = res["updated_bytes"]
+    issues.extend(res.get("issues") or [])
+    issues.extend(res.get("warnings") or [])
+    info.extend(res.get("info") or [])
 
   elif ext == ".docx":
     try:
@@ -356,28 +458,24 @@ def audit_bytes(filename: str, data: bytes, depth: int = 0) -> list[str]:
   elif ext == ".ifc":
     head = data[:2048].decode("latin-1", errors="replace")
     tail = data[-2048:].decode("latin-1", errors="replace")
-    entities = data.count(b"\n#")
-    schema = re.search(r"FILE_SCHEMA\s*\(\s*\(([^)]+)\)", head)
-    info.append(
-        f"IFC: ~{entities} entities, schema={schema.group(1) if schema else '?'}"
-    )
     if "ISO-10303-21;" not in head:
       issues.append("FAIL: IFC missing ISO-10303-21 header")
     if "END-ISO-10303-21;" not in tail:
       issues.append("FAIL: IFC missing END-ISO-10303-21 footer (truncated?)")
-    if entities < 5:
-      issues.append(f"WARN: IFC has very few entities ({entities})")
+    if not issues:
+      res = aegis_eng.verify_ifc_bytes(
+          data, clearance_m=ifc_clearance_m, render_png=render_ifc
+      )
+      issues.extend(res.get("issues") or [])
+      issues.extend(res.get("warnings") or [])
+      info.extend(res.get("info") or [])
+      png_bytes = res.get("png_bytes")
 
   elif ext == ".dxf":
-    text = data.decode("latin-1", errors="replace")
-    has_eof = "EOF" in text[-256:]
-    has_entities = "ENTITIES" in text
-    info.append(
-        f"DXF: {len(text.splitlines())} lines, ENTITIES={has_entities},"
-        f" EOF={has_eof}"
-    )
-    if not has_entities or not has_eof:
-      issues.append("FAIL: DXF missing ENTITIES section or EOF marker")
+    res = aegis_eng.verify_dxf_bytes(data)
+    issues.extend(res.get("issues") or [])
+    issues.extend(res.get("warnings") or [])
+    info.extend(res.get("info") or [])
 
   else:
     if b"\x00" not in data[:4096]:
@@ -391,7 +489,7 @@ def audit_bytes(filename: str, data: bytes, depth: int = 0) -> list[str]:
     else:
       info.append(f"BINARY OK: {size} bytes")
 
-  return issues + info
+  return issues + info, updated_bytes, png_bytes
 
 
 class MCPServer(taskbridge.MCPClient):
@@ -431,25 +529,26 @@ class MCPServer(taskbridge.MCPClient):
 
 
 class ToolSuite:
-  """Container, MCP, multimodal visual, and deterministic audit tools."""
+  """Container, serve-side engineering, MCP, multimodal, and audit tools."""
 
   def __init__(
       self,
       session: taskbridge.Session,
       enable_vision: bool = True,
       enable_audit: bool = True,
+      enable_serve_tools: bool = True,
       finish_margin_sec: float = 180.0,
   ):
     self.session = session
     self.enable_vision = enable_vision
     self.enable_audit = enable_audit
+    self.enable_serve_tools = enable_serve_tools
     self.finish_margin = finish_margin_sec
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
-    self.mcp_direct_funcs: list[dict[str, Any]] = []
-    self.mcp_catalog_mode = False
-    self.mcp_prompt_note = ""
+    self.mcp_directory = ""
     self.pending_images: list[PendingImage] = []
     self.vision_supported = enable_vision
+    self._obs_counter = 0
 
   def drain_images(self) -> list[PendingImage]:
     """Returns and clears queued multimodal images from the last tool round."""
@@ -466,7 +565,11 @@ class ToolSuite:
     )
 
   async def connect_mcp(self) -> str:
-    """Connects to the task's MCP servers and builds direct or lazy catalog."""
+    """Indexes task MCP servers before Turn 1 into a compact ~400-token directory.
+
+    Always keeps tool schemas static (`mcp_find` + `mcp_call`) so top-level
+    prefix caches stay byte-identical and 55K+ schema bloat is eliminated.
+    """
     for spec in self.session.mcp_servers:
       server = MCPServer(self.session, spec)
       try:
@@ -481,53 +584,41 @@ class ToolSuite:
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
     if not self.mcp:
-      self.mcp_prompt_note = ""
+      self.mcp_directory = ""
       return ""
 
-    functions = [
-        {
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": (t.get("description") or t["name"])[:1024],
-                "parameters": (
-                    {
-                        k: v
-                        for k, v in (t.get("inputSchema") or {}).items()
-                        if k != "$schema"
-                    }
-                    or {"type": "object", "properties": {}}
-                ),
-            },
-        }
-        for name, (_, t) in self.mcp.items()
-    ]
-    if (
-        len(functions) <= MAX_DIRECT_MCP_TOOLS
-        and len(json.dumps(functions)) <= DIRECT_MCP_CHARS
-    ):
-      self.mcp_direct_funcs = functions
-      self.mcp_catalog_mode = False
-      return "direct"
-
-    self.mcp_direct_funcs = []
-    self.mcp_catalog_mode = True
     grouped: dict[str, list[str]] = {}
-    for name, (server, _) in self.mcp.items():
-      grouped.setdefault(server.name, []).append(name)
-    return "\n".join(
-        f"  - {srv} ({len(names)} tools): {', '.join(names)}"
-        for srv, names in grouped.items()
-    )
+    for name, (server, t) in self.mcp.items():
+      short_desc = re.sub(r"\s+", " ", (t.get("description") or "").strip())[:60]
+      entry = f"{name} ({short_desc})" if short_desc else name
+      grouped.setdefault(server.name, []).append(entry)
+
+    lines = [
+        "## Task MCP Directory (Progressive Discovery — use `mcp_find` & `mcp_call`)",
+        "Check correspondence/email/tracker servers FIRST for late addenda or"
+        " required app actions. For reading/writing local PDFs/XLSX/DOCX files,"
+        " prefer native Python/bash over MCP file tools.",
+    ]
+    for srv, entries in grouped.items():
+      shown = entries[:25]
+      lines.append(f"- **{srv}** ({len(entries)} tools): " + "; ".join(shown))
+      if len(entries) > len(shown):
+        lines.append(
+            f"  ... (+{len(entries) - len(shown)} more on {srv}; search with"
+            f" `mcp_find`)"
+        )
+    self.mcp_directory = "\n".join(lines)[:4000]
+    return self.mcp_directory
 
   def schemas(self, read_only: bool = False) -> list[dict[str, Any]]:
-    """Returns OpenAI function-tool schemas for worker or read-only verifier."""
+    """Returns compact, byte-stable function-tool schemas."""
     tools = [
         tool_def(
             "bash",
             "Run a bash command in the task container and return exit code and"
             " output. Each call starts in workdir; only filesystem state"
-            " persists."
+            " persists. Bulky outputs (>12 KB) are saved to"
+            " `/tmp/.ple_harness/obs/` with a head+tail preview."
             + (
                 " READ-ONLY REVIEW MODE: do not modify project deliverables."
                 if read_only
@@ -584,40 +675,53 @@ class ToolSuite:
     if self.enable_vision and self.vision_supported:
       tools += [
           tool_def(
+              "index_pdf",
+              "Zero-vision-token indexer for a PDF drawing set: returns page"
+              " sizes, vector vs. raster sheet detection, bottom-right title-"
+              "block text, and pdfplumber schedule table previews.",
+              ["path"],
+              path={"type": "string"},
+          ),
+          tool_def(
+              "render_pdf",
+              "Render 1-4 PDF pages to PNG for visual inspection plus"
+              " co-registered vector text. Full sheets include a 4x4 A1-D4"
+              " coordinate grid (`show_grid=true`). Zoom crystal-clear into"
+              " details via `grid_cell` (e.g. 'C3' or 'B2-D4') OR normalized"
+              " `crop` [x0, y0, x1, y1] at 250-300 DPI.",
+              ["path"],
+              path={"type": "string"},
+              pages={
+                  "type": "string",
+                  "description": "1-based page spec, e.g. '1', '1-3', '2,5'.",
+              },
+              dpi={
+                  "type": "integer",
+                  "description": "DPI (72-300; default 130 overview, 260 zoomed).",
+              },
+              grid_cell={
+                  "type": "string",
+                  "description": "Optional 4x4 grid cell/range like 'C3' or 'B2-D4'.",
+              },
+              crop={
+                  "type": "array",
+                  "items": {"type": "number"},
+                  "description": "Optional normalized crop box [x0, y0, x1, y1] in [0,1].",
+              },
+              show_grid={
+                  "type": "boolean",
+                  "description": "Overlay A1-D4 grid on uncropped overviews (default true).",
+              },
+          ),
+          tool_def(
               "view_image",
               "Visually inspect a PNG, JPEG, GIF, or WEBP image from the task"
-              " container (e.g., drawings, schematics, plots, rendered pages).",
+              " container (drawings, schematics, plots, rendered pages).",
               ["path"],
               path={"type": "string"},
               max_dim={
                   "type": "integer",
                   "description": "Max image dimension in px (default 1536).",
-              },
-          ),
-          tool_def(
-              "render_pdf",
-              "Render 1 to 4 pages of a PDF to PNG for direct visual"
-              " inspection (plus extracted text). Use `crop` as normalized"
-              " [x0, y0, x1, y1] in 0..1 to zoom into drawing callouts, notes,"
-              " or schedules.",
-              ["path"],
-              path={"type": "string"},
-              pages={
-                  "type": "string",
-                  "description": (
-                      "1-based page spec, e.g. '1', '1-3', or '2,5' (max 4)."
-                  ),
-              },
-              dpi={
-                  "type": "integer",
-                  "description": "Render DPI (72-300; default 150, 220 cropped).",
-              },
-              crop={
-                  "type": "array",
-                  "items": {"type": "number"},
-                  "description": (
-                      "Optional normalized crop box [x0, y0, x1, y1] in [0, 1]."
-                  ),
               },
           ),
       ]
@@ -626,53 +730,134 @@ class ToolSuite:
           tool_def(
               "audit_deliverable",
               "Deterministically audit a deliverable file (or .zip archive)"
-              " for existence, symlink safety, size limit, Excel formula &"
-              " cached-value errors, DOCX placeholders, PDF pages, JSON/CSV/"
-              "Python/IFC/DXF validity.",
+              " using Rust Excel formula recalculation (formualizer/wolfxl),"
+              " 6-invariant workbook checks (errors, cycles, uncached None,"
+              " hardcoded overrides, text-numbers), isolated IFC4/3D clash &"
+              " MEP connectivity checks, DXF geometry checks, DOCX/PDF/JSON/"
+              "CSV/PY checks, and optional cross-file numerical parity.",
               ["path"],
               path={"type": "string"},
+              recalc_xlsx={
+                  "type": "boolean",
+                  "description": (
+                      "If true on an .xlsx file (worker mode only), recalculate"
+                      " all Excel formulas in Rust and write cached values back"
+                      " to disk."
+                  ),
+              },
+              ifc_clearance_m={
+                  "type": "number",
+                  "description": (
+                      "Optional minimum clearance in meters for IFC soft-clash"
+                      " checking (default 0)."
+                  ),
+              },
+              render_ifc={
+                  "type": "boolean",
+                  "description": (
+                      "If true on an .ifc file, attach 2D Plan (XY) and"
+                      " Elevation (XZ) PNG verification renders."
+                  ),
+              },
+              parity_paths={
+                  "type": "array",
+                  "items": {"type": "string"},
+                  "description": (
+                      "Optional additional deliverable paths to cross-check for"
+                      " numerical/unit parity against `path`."
+                  ),
+              },
+          )
+      )
+    if self.enable_serve_tools:
+      tools.append(
+          tool_def(
+              "serve_python",
+              "Run Python inside the serve container's pre-installed engineering"
+              " environment: numpy, scipy, pandas, ortools (CP-SAT/MILP), pulp,"
+              " pint, sympy, networkx, ifcopenshell, ifcclash, trimesh, rtree,"
+              " shapely, ezdxf, formualizer, wolfxl, openpyxl, pymupdf,"
+              " pdfplumber, matplotlib, python-docx, plus `import aegis_eng`"
+              " (make_ureg(), route_3d_mep(), verify_ifc_bytes(),"
+              " recalc_and_audit_xlsx_bytes()). Stages `input_paths` from task"
+              " container into cwd, runs `code`, and copies `output_files` back"
+              " to the task container."
+              + (
+                  " READ-ONLY REVIEW MODE: `output_files` writes are blocked."
+                  if read_only
+                  else ""
+              ),
+              ["code"],
+              code={"type": "string"},
+              input_paths={
+                  "type": "array",
+                  "items": {"type": "string"},
+                  "description": (
+                      "Task container file paths to stage into serve cwd"
+                      " (accessible by basename or relative path)."
+                  ),
+              },
+              output_files={
+                  "type": "object",
+                  "description": (
+                      "Map of `{local_filename_in_serve_cwd:"
+                      " task_container_dest_path}` to write back (binary-safe)."
+                  ),
+              },
+              inspect_images={
+                  "type": "array",
+                  "items": {"type": "string"},
+                  "description": (
+                      "Optional local PNG/JPEG filenames written in serve cwd"
+                      " to attach for visual inspection."
+                  ),
+              },
+              timeout_sec={
+                  "type": "integer",
+                  "description": "Timeout in seconds (default 120, max 300).",
+              },
           )
       )
     if self.mcp:
-      if self.mcp_direct_funcs and not read_only:
-        tools += self.mcp_direct_funcs
-      elif self.mcp_direct_funcs and read_only:
-        tools += [
-            f
-            for f in self.mcp_direct_funcs
-            if not MUTATING_MCP_RE.search(f["function"]["name"])
-        ]
-      else:
-        tools += [
-            tool_def(
-                "mcp_find",
-                "Search task MCP tools and display their full parameter"
-                " schemas.",
-                ["query"],
-                query={"type": "string"},
-            ),
-            tool_def(
-                "mcp_call",
-                "Invoke a task MCP tool by exact name."
-                + (
-                    " READ-ONLY REVIEW MODE: mutating tools are blocked."
-                    if read_only
-                    else ""
-                ),
-                ["tool", "arguments"],
-                tool={"type": "string"},
-                arguments={"type": "object"},
-            ),
-        ]
+      tools += [
+          tool_def(
+              "mcp_find",
+              "Search task MCP tools by keyword and return full parameter"
+              " schemas (top 6 matches).",
+              ["query"],
+              query={"type": "string"},
+              server={
+                  "type": "string",
+                  "description": "Optional MCP server name filter.",
+              },
+          ),
+          tool_def(
+              "mcp_call",
+              "Invoke a task MCP tool by exact name from `mcp_find`."
+              + (
+                  " READ-ONLY REVIEW MODE: mutating tools are blocked."
+                  if read_only
+                  else ""
+              ),
+              ["tool", "arguments"],
+              tool={"type": "string"},
+              arguments={"type": "object"},
+          ),
+      ]
     return tools[:MAX_TOOLS]
 
-  def find_mcp(self, query: str) -> str:
+  def find_mcp(self, query: str, server: str | None = None) -> str:
     """Searches MCP tools by name/description and returns matching schemas."""
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+    srv_filter = (server or "").strip().lower()
 
     def score(item: tuple[str, tuple[MCPServer, dict[str, Any]]]) -> int:
-      name, (_, t) = item
+      name, (srv, t) = item
+      if srv_filter and srv.name.lower() != srv_filter:
+        return -1
       text = f"{name} {t.get('description') or ''}".lower()
+      if not words:
+        return 1
       return (
           (query == name) * 100
           + sum(w in name.lower() for w in words) * 3
@@ -681,12 +866,13 @@ class ToolSuite:
 
     best = [
         item
-        for item in sorted(self.mcp.items(), key=score, reverse=True)[:8]
+        for item in sorted(self.mcp.items(), key=score, reverse=True)[:6]
         if score(item) > 0
     ]
     if not best:
       return (
-          f"no tool matches {query!r}; check tool names in the system prompt"
+          f"no tool matches {query!r}; check available servers in the MCP"
+          " directory."
       )
     found = [
         f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
@@ -700,7 +886,7 @@ class ToolSuite:
   async def dispatch(
       self, name: str, args: dict[str, Any], read_only: bool = False
   ) -> str:
-    """Dispatches a single tool call and returns clipped text output."""
+    """Dispatches a single tool call and returns bounded text output."""
     await self.session.log(f"{name} {json.dumps(args)[:350]}")
     try:
       if name == "mcp_call":
@@ -726,19 +912,46 @@ class ToolSuite:
         return clip(await server.call(t["name"], args))
 
       if name == "mcp_find":
-        return self.find_mcp(str(args.get("query", "")))
+        return self.find_mcp(
+            str(args.get("query", "")), args.get("server")
+        )
 
       if read_only and name in ("write_file", "edit_file"):
         return f"error: {name} is disabled in read-only verifier mode."
 
+      if name == "bash":
+        return await self.bash(
+            str(args.get("command", "")),
+            int(args.get("timeout_sec", 120) or 120),
+            read_only=read_only,
+        )
+      if name == "audit_deliverable":
+        return clip(
+            await self.audit_deliverable(
+                str(args.get("path", "")),
+                recalc_xlsx=bool(args.get("recalc_xlsx", False)) and not read_only,
+                ifc_clearance_m=float(args.get("ifc_clearance_m", 0.0) or 0.0),
+                render_ifc=bool(args.get("render_ifc", False)),
+                parity_paths=args.get("parity_paths"),
+            )
+        )
+      if name == "serve_python":
+        return await self.serve_python(
+            str(args.get("code", "")),
+            input_paths=args.get("input_paths"),
+            output_files=None if read_only else args.get("output_files"),
+            inspect_images=args.get("inspect_images"),
+            timeout_sec=int(args.get("timeout_sec", 120) or 120),
+            read_only=read_only,
+        )
+
       handlers = {
-          "bash": self.bash,
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
           "view_image": self.view_image,
+          "index_pdf": self.index_pdf,
           "render_pdf": self.render_pdf,
-          "audit_deliverable": self.audit_deliverable,
       }
       fn = handlers.get(name)
       if fn is None:
@@ -756,8 +969,24 @@ class ToolSuite:
     ) as exc:
       return f"error: {type(exc).__name__}: {exc}"
 
-  async def bash(self, command: str, timeout_sec: int = 120) -> str:
-    """Runs `command` in the task container via bash."""
+  async def _offload_text(self, text: str, read_only: bool) -> str:
+    """Offloads bulky (>12 KB) outputs at ingestion without mutating history."""
+    if len(text) <= OFFLOAD_TRIGGER_CHARS:
+      return text
+    obs_path = None
+    if not read_only:
+      self._obs_counter += 1
+      obs_path = f"/tmp/.ple_harness/obs/turn_{self._obs_counter:03d}.txt"
+      try:
+        await self.session.write_file(obs_path, text)
+      except Exception:  # pylint: disable=broad-exception-caught
+        obs_path = None
+    return head_tail_preview(text, obs_path)
+
+  async def bash(
+      self, command: str, timeout_sec: int = 120, *, read_only: bool = False
+  ) -> str:
+    """Runs `command` in the task container via bash with ingestion offloading."""
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     left = self.session.time_left()
     if left is not None:
@@ -767,10 +996,8 @@ class ToolSuite:
     )
     note = " (timed out)" if res.get("timed_out") else ""
     note += " (output truncated)" if res.get("truncated") else ""
-    return (
-        f"exit code {res['exit_code']}{note}\n"
-        f"{res['output'] or '(no output)'}"
-    )
+    raw = f"exit code {res['exit_code']}{note}\n{res['output'] or '(no output)'}"
+    return await self._offload_text(raw, read_only=read_only)
 
   async def read_file(
       self, path: str, offset: int = 1, limit: int = 1500
@@ -788,9 +1015,9 @@ class ToolSuite:
       )
     if b"\x00" in data[:8192]:
       hint = (
-          f"call render_pdf(path={full!r}) to view it"
+          f"call index_pdf(path={full!r}) or render_pdf(path={full!r})"
           if full.lower().endswith(".pdf")
-          else "inspect it with bash (python3, openpyxl, unzip -l, etc.)"
+          else "inspect with serve_python or bash (openpyxl, ifcopenshell, etc.)"
       )
       return f"{full} is a binary file ({len(data)} bytes); {hint}."
     lines = data.decode("utf-8", "replace").splitlines()
@@ -854,12 +1081,32 @@ class ToolSuite:
         encode_image_bytes, data, max_dim
     )
     self.pending_images.append(
-        PendingImage(label=f"Image {full} ({w}x{h})", mime=out_mime, b64=b64)
+        PendingImage(
+            label=f"Image {full} ({w}x{h})",
+            mime=out_mime,
+            b64=b64,
+            resolution="HIGH",
+        )
     )
     return (
         f"Attached image {full} ({out_mime}, {w}x{h} px) in the next visual"
         " inspection message."
     )
+
+  async def index_pdf(self, path: str) -> str:
+    """Indexes a PDF's page sizes, vector/raster status, title blocks, & tables."""
+    full = self.resolve(path)
+    res = await self.session.read_result(full)
+    if not res.get("ok"):
+      return f"error: could not read {full}: {res.get('error')}"
+    if res.get("truncated"):
+      return (
+          f"{full} exceeds 10 MB WebSocket limit; inspect page count via"
+          f" `pdfinfo {shlex.quote(full)}` or render single pages with"
+          " `render_pdf`."
+      )
+    pdf_bytes = base64.b64decode(res.get("content_b64") or "")
+    return await asyncio.to_thread(index_pdf_bytes, full, pdf_bytes)
 
   async def render_pdf(
       self,
@@ -867,14 +1114,22 @@ class ToolSuite:
       pages: str = "1",
       dpi: int | None = None,
       crop: list[float] | None = None,
+      grid_cell: str | None = None,
+      show_grid: bool = True,
   ) -> str:
-    """Renders 1–4 pages of a PDF (with optional zoom crop) for vision."""
+    """Renders 1-4 pages of a PDF (gridded overview or high-DPI zoom crop)."""
     if not self.vision_supported:
       return "vision is unavailable on this model; extract PDF text via bash."
     full = self.resolve(path)
-    eff_dpi = max(72, min(int(dpi or (220 if crop else 150)), 300))
     crop_box: tuple[float, float, float, float] | None = None
-    if crop is not None:
+    if grid_cell:
+      crop_box = parse_grid_cell(str(grid_cell))
+      if crop_box is None:
+        return (
+            f"error: invalid grid_cell {grid_cell!r}; use A1-D4 or range like"
+            " 'B2-D4'"
+        )
+    elif crop is not None:
       if not isinstance(crop, list) or len(crop) != 4:
         return "error: crop must be a 4-number list [x0, y0, x1, y1] in [0, 1]"
       x0, y0, x1, y1 = (max(0.0, min(1.0, float(v))) for v in crop)
@@ -882,23 +1137,28 @@ class ToolSuite:
         return "error: crop requires x1 > x0 and y1 > y0"
       crop_box = (x0, y0, x1, y1)
 
-    # Try serve-side in-memory rendering first (zero container files, works on
-    # any container image for PDFs up to 10 MB).
+    is_zoomed = crop_box is not None
+    eff_dpi = max(72, min(int(dpi or (260 if is_zoomed else 130)), 300))
+
     res = await self.session.read_result(full)
     if not res.get("ok"):
       return f"error: could not read {full}: {res.get('error')}"
     if not res.get("truncated"):
       pdf_bytes = base64.b64decode(res.get("content_b64") or "")
       note_text, imgs = await asyncio.to_thread(
-          self._render_pdf_bytes, full, pdf_bytes, pages, eff_dpi, crop_box
+          self._render_pdf_bytes,
+          full,
+          pdf_bytes,
+          pages,
+          eff_dpi,
+          crop_box,
+          bool(show_grid) and not is_zoomed,
       )
       self.pending_images.extend(imgs)
       return note_text
 
-    # Fallback for PDFs > 10 MB: render single page(s) inside task container to
-    # /tmp/.ple_vis/ and pull PNG back via read_file.
     return await self._render_large_pdf_in_container(
-        full, pages, eff_dpi, crop_box
+        full, pages, eff_dpi, crop_box, bool(show_grid) and not is_zoomed
     )
 
   def _render_pdf_bytes(
@@ -908,8 +1168,9 @@ class ToolSuite:
       pages: str,
       dpi: int,
       crop_box: tuple[float, float, float, float] | None,
+      draw_grid: bool,
   ) -> tuple[str, list[PendingImage]]:
-    """Renders PDF bytes in memory using PyMuPDF inside the serve container."""
+    """Renders PDF bytes in memory using PyMuPDF with optional 4x4 grid."""
     notes: list[str] = []
     imgs: list[PendingImage] = []
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
@@ -923,7 +1184,7 @@ class ToolSuite:
       notes.append(
           f"PDF {full}: {total} total page(s); rendering"
           f" {[i + 1 for i in indices]} at {dpi} DPI"
-          + (f" crop={crop_box}" if crop_box else "")
+          + (f" crop={crop_box}" if crop_box else (" (4x4 A1-D4 grid)" if draw_grid else ""))
       )
       mat = pymupdf.Matrix(dpi / 72.0, dpi / 72.0)
       for idx in indices:
@@ -939,24 +1200,39 @@ class ToolSuite:
               rect.y0 + y1 * rect.height,
           )
         pix = page.get_pixmap(matrix=mat, clip=clip_rect, alpha=False)
+        png_raw = pix.tobytes("png")
+        if draw_grid:
+          png_raw = overlay_4x4_grid(png_raw)
         out_mime, b64, (w, h) = encode_image_bytes(
-            pix.tobytes("png"), max_dim=1800
+            png_raw, max_dim=1800 if crop_box else 1500
         )
         label = (
             f"{full} page {idx + 1}/{total}"
-            + (f" crop={crop_box}" if crop_box else "")
+            + (f" crop={crop_box}" if crop_box else " [A1-D4 overview]")
             + f" ({w}x{h})"
         )
-        imgs.append(PendingImage(label=label, mime=out_mime, b64=b64))
-        extracted = (
-            page.get_text("text", clip=clip_rect)
-            if clip_rect
-            else page.get_text("text")
-        ).strip()
-        if extracted:
-          notes.append(f"--- Page {idx + 1} text ---\n{extracted[:1800]}")
+        imgs.append(
+            PendingImage(
+                label=label,
+                mime=out_mime,
+                b64=b64,
+                resolution="HIGH" if crop_box else "MEDIUM",
+            )
+        )
+        # Co-registered vector text inside the exact rendered region
+        if clip_rect:
+          extracted = page.get_text("text", clip=clip_rect).strip()
         else:
-          notes.append(f"--- Page {idx + 1} text --- (no embedded text; raster)")
+          extracted = page.get_text("text").strip()
+        if extracted:
+          notes.append(
+              f"--- Page {idx + 1} co-registered vector text ---\n"
+              + extracted[:2400]
+          )
+        else:
+          notes.append(
+              f"--- Page {idx + 1} vector text --- (no embedded text; raster sheet)"
+          )
     return "\n".join(notes), imgs
 
   async def _render_large_pdf_in_container(
@@ -965,6 +1241,7 @@ class ToolSuite:
       pages: str,
       dpi: int,
       crop_box: tuple[float, float, float, float] | None,
+      draw_grid: bool,
   ) -> str:
     """Fallback renderer for PDFs >10 MB using container-side pdftoppm."""
     first_page = 1
@@ -1003,7 +1280,9 @@ class ToolSuite:
           buf = io.BytesIO()
           cropped.save(buf, format="PNG")
           data = buf.getvalue()
-      return encode_image_bytes(data, max_dim=1800)
+      elif draw_grid:
+        data = overlay_4x4_grid(data)
+      return encode_image_bytes(data, max_dim=1800 if crop_box else 1500)
 
     out_mime, b64, (w, h) = await asyncio.to_thread(_crop_and_encode, raw)
     self.pending_images.append(
@@ -1011,13 +1290,22 @@ class ToolSuite:
             label=f"{full} page {first_page} ({w}x{h})",
             mime=out_mime,
             b64=b64,
+            resolution="HIGH" if crop_box else "MEDIUM",
         )
     )
     return (
         f"Rendered large PDF {full} page {first_page} ({out_mime}, {w}x{h} px)."
     )
 
-  async def audit_deliverable(self, path: str) -> str:
+  async def audit_deliverable(
+      self,
+      path: str,
+      *,
+      recalc_xlsx: bool = False,
+      ifc_clearance_m: float = 0.0,
+      render_ifc: bool = False,
+      parity_paths: list[str] | None = None,
+  ) -> str:
     """Deterministically audits a deliverable path or directory."""
     full = self.resolve(path)
     stat_cmd = (
@@ -1073,9 +1361,200 @@ class ToolSuite:
       )
     if size <= 10_000_000:
       data = await self.session.read_file(full)
-      report = await asyncio.to_thread(audit_bytes, full, data)
+      report, updated_xlsx, png_bytes = await asyncio.to_thread(
+          audit_bytes,
+          full,
+          data,
+          recalc_xlsx=recalc_xlsx,
+          ifc_clearance_m=ifc_clearance_m,
+          render_ifc=render_ifc,
+      )
+      if updated_xlsx is not None:
+        await self.session.write_file(full, updated_xlsx)
+        report.append(
+            f"RECALC WRITTEN BACK: {full} updated with Rust-evaluated cached"
+            f" formula values ({len(updated_xlsx):,} bytes)"
+        )
+        data = updated_xlsx
+      if png_bytes and self.vision_supported:
+        out_mime, b64, (w, h) = await asyncio.to_thread(
+            encode_image_bytes, png_bytes, 1600
+        )
+        self.pending_images.append(
+            PendingImage(
+                label=f"IFC 2D Verification Views for {full} ({w}x{h})",
+                mime=out_mime,
+                b64=b64,
+                resolution="HIGH",
+            )
+        )
+        report.append("Attached IFC 2D Plan/Elevation verification image.")
+
+      # Optional cross-deliverable numerical parity check
+      if parity_paths and isinstance(parity_paths, list):
+        files_map: dict[str, bytes] = {posixpath.basename(full): data}
+        for other in parity_paths[:8]:
+          ofull = self.resolve(str(other))
+          if ofull == full:
+            continue
+          ores = await self.session.read_result(ofull)
+          if ores.get("ok") and not ores.get("truncated"):
+            files_map[posixpath.basename(ofull)] = base64.b64decode(
+                ores.get("content_b64") or ""
+            )
+        if len(files_map) >= 2:
+          parity = await asyncio.to_thread(
+              aegis_eng.audit_numerical_parity, files_map
+          )
+          if parity["mismatches"]:
+            report.append(
+                f"WARN: cross-deliverable numerical parity found"
+                f" {len(parity['mismatches'])} discrepancy(ies):"
+            )
+            for mm in parity["mismatches"][:10]:
+              report.append(f"  - {mm}")
+          else:
+            report.append(
+                f"PARITY OK: {parity['checked_shared_labels']} shared metric(s)"
+                " consistent across deliverables."
+            )
+
       return f"Audit {full} ({size} bytes):\n" + "\n".join(report)
     return (
         f"Audit {full}: regular file, {size / (1 << 20):.2f} MiB (>10 MB;"
         " verify internal contents via bash python3)."
     )
+
+  async def serve_python(
+      self,
+      code: str,
+      *,
+      input_paths: list[str] | None = None,
+      output_files: dict[str, str] | None = None,
+      inspect_images: list[str] | None = None,
+      timeout_sec: int = 120,
+      read_only: bool = False,
+  ) -> str:
+    """Executes Python inside `/opt/harness/venv` with staged task files."""
+    eff_timeout = max(5, min(int(timeout_sec or 120), 300))
+    left = self.session.time_left()
+    if left is not None:
+      eff_timeout = min(eff_timeout, max(5, int(left - self.finish_margin)))
+
+    with tempfile.TemporaryDirectory(prefix="aegis-serve-py-") as td:
+      staged: list[str] = []
+      for inp in input_paths or []:
+        full = self.resolve(str(inp))
+        res = await self.session.read_result(full)
+        if not res.get("ok"):
+          return f"error: failed to stage input {full}: {res.get('error')}"
+        if res.get("truncated"):
+          return (
+              f"error: input {full} exceeds 10 MB WebSocket frame limit; process"
+              " it inside the task container with `bash`."
+          )
+        raw = base64.b64decode(res.get("content_b64") or "")
+        base = posixpath.basename(full) or "input.bin"
+        dst = os.path.join(td, base)
+        if os.path.exists(dst):
+          stem, ext = os.path.splitext(base)
+          dst = os.path.join(td, f"{stem}_{len(staged)}{ext}")
+        with open(dst, "wb") as fh:
+          fh.write(raw)
+        staged.append(os.path.basename(dst))
+
+      script_path = os.path.join(td, "_aegis_script.py")
+      with open(script_path, "w", encoding="utf-8") as fh:
+        fh.write(code)
+
+      env = {
+          **os.environ,
+          "PYTHONPATH": (
+              f"{SERVE_ROOT}:{os.environ['PYTHONPATH']}"
+              if os.environ.get("PYTHONPATH")
+              else SERVE_ROOT
+          ),
+          "OPENBLAS_NUM_THREADS": "2",
+          "OMP_NUM_THREADS": "2",
+          "MALLOC_ARENA_MAX": "2",
+          "MPLBACKEND": "Agg",
+      }
+
+      def _run() -> tuple[int, str, bool]:
+        try:
+          proc = subprocess.run(
+              [sys.executable, script_path],
+              cwd=td,
+              env=env,
+              capture_output=True,
+              text=True,
+              timeout=eff_timeout,
+              check=False,
+          )
+          combined = proc.stdout
+          if proc.stderr:
+            combined = (combined + "\n" if combined else "") + proc.stderr
+          return proc.returncode, combined, False
+        except subprocess.TimeoutExpired as exc:
+          out_s = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+          err_s = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+          return 124, f"{out_s}\n{err_s}\n[timed out after {eff_timeout}s]", True
+
+      rc, output, timed_out = await asyncio.to_thread(_run)
+
+      written_notes: list[str] = []
+      if not read_only and isinstance(output_files, dict) and rc == 0:
+        for local_name, container_dest in output_files.items():
+          local_path = os.path.realpath(os.path.join(td, str(local_name)))
+          if not local_path.startswith(os.path.realpath(td) + os.sep):
+            written_notes.append(f"SKIP unsafe output path {local_name!r}")
+            continue
+          if not os.path.isfile(local_path) or os.path.islink(local_path):
+            written_notes.append(f"WARN missing output {local_name!r}")
+            continue
+          with open(local_path, "rb") as fh:
+            out_bytes = fh.read()
+          if len(out_bytes) > MAX_DELIVERABLE_BYTES:
+            written_notes.append(
+                f"FAIL output {local_name!r} exceeds 95 MiB limit"
+            )
+            continue
+          dest_full = self.resolve(str(container_dest))
+          await self.session.write_file(dest_full, out_bytes)
+          written_notes.append(
+              f"wrote {dest_full} ({len(out_bytes):,} bytes)"
+          )
+
+      attached_imgs = 0
+      if self.vision_supported and isinstance(inspect_images, list):
+        for img_name in inspect_images[:4]:
+          lp = os.path.realpath(os.path.join(td, str(img_name)))
+          if (
+              lp.startswith(os.path.realpath(td) + os.sep)
+              and os.path.isfile(lp)
+              and not os.path.islink(lp)
+          ):
+            with open(lp, "rb") as fh:
+              raw_img = fh.read()
+            out_mime, b64, (w, h) = await asyncio.to_thread(
+                encode_image_bytes, raw_img, 1600
+            )
+            self.pending_images.append(
+                PendingImage(
+                    label=f"serve_python image {img_name} ({w}x{h})",
+                    mime=out_mime,
+                    b64=b64,
+                    resolution="HIGH",
+                )
+            )
+            attached_imgs += 1
+
+    header = f"serve_python exit code {rc}" + (" (timed out)" if timed_out else "")
+    if staged:
+      header += f" | staged={staged}"
+    if written_notes:
+      header += "\nOutputs: " + "; ".join(written_notes)
+    if attached_imgs:
+      header += f"\nAttached {attached_imgs} verification image(s)."
+    raw_out = f"{header}\n{output.strip() or '(no output)'}"
+    return await self._offload_text(raw_out, read_only=read_only)

@@ -12,38 +12,59 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hardened, prompt-cache-first streaming LLM engine for Aegis-PLE.
+"""Hardened, prompt-cache-first streaming LLM engine for Aegis-PLE v2.
 
-Supports all eleven Google-sponsored `google-cloud/*` models as well as local
-OpenAI, Anthropic, Gemini, and OpenAI-compatible endpoints:
-- Preserves Gemini `extra_content` thought signatures and Claude signed
-  `thinking_blocks` across streamed tool-call turns.
-- Adds explicit Claude `cache_control` breakpoints while keeping earlier
-  conversation prefixes byte-stable for maximum cache hit rates.
-- Leaves `reasoning_effort` unset in `auto` mode for `google-cloud/*` endpoints
-  so the evaluation gateway injects the model's highest tier (`XHIGH` on
-  Gemini 4 Neon/Hydrogen, `HIGH` on Carbon/Argon, `max` on Claude/GLM).
-- Attaches multimodal images safely in `role: "user"` follow-up messages with
-  sliding-window image eviction and automatic HTTP 400 fallback for text-only
-  endpoints.
-- Implements deadline-aware retries, Responses API fallback, and cache-aware
-  context compaction.
+Supports two native transports with identical orchestration semantics:
+1. **Native Gemini API (`google-genai` via `GOOGLE_GEMINI_BASE_URL`)**:
+   - Used automatically on Gemini models (`google-cloud/gemini-*`, `gemini/*`)
+     when `AEGIS_USE_NATIVE_GEMINI=1` and `GOOGLE_GEMINI_BASE_URL` is set.
+   - Replays returned `Content.parts` verbatim (lossless `thought_signature`
+     round-tripping across parallel `function_call` turns).
+   - Uses per-part `media_resolution` (`LOW`/`MEDIUM`/`HIGH`) on PDF renders.
+   - Keeps `thinking_level`, `system_instruction`, and `tools` byte-frozen for
+     Gemini 4's 95% implicit KV prefix cache discount, and omits `thinking_config`
+     in `auto` mode on `google-cloud/*` so the evaluation gateway injects `XHIGH`.
+2. **OpenAI-Compatible Chat Completions & Responses API**:
+   - Supports Claude Opus 5.5 (explicit `cache_control` breakpoints & signed
+     `thinking_blocks`), GLM 5.2, GPT-OSS 120B, Gemma 4, Llama 4, and mocks.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
+import hashlib
 import json
 import os
+import random
 import re
 import types
 from typing import Any
 
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as gtypes
 import openai
 import prompts
 import taskbridge
 import tools as tools_mod
+
+_transport_errs: list[type[BaseException]] = [ConnectionError]
+for _mod_name, _attr_name in (
+    ("httpx", "HTTPError"),
+    ("aiohttp", "ClientError"),
+):
+  try:
+    _m = __import__(_mod_name)
+    _cls = getattr(_m, _attr_name, None)
+    if isinstance(_cls, type) and issubclass(_cls, BaseException):
+      _transport_errs.append(_cls)
+  except ImportError:
+    pass
+_TRANSIENT_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = tuple(
+    _transport_errs
+)
 
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 RESPONSES_MODELS = ("gpt-6",)
@@ -99,9 +120,9 @@ DELTA_FIELDS = {
     "reasoning",
 }
 
-RETRY_WAITS = (5, 15, 30, 60, 120)
-KEEP_RECENT_RESULTS = 14
-MAX_ACTIVE_IMAGES = 6
+RETRY_WAITS = (5, 12, 25, 45, 75, 120, 180)
+KEEP_RECENT_RESULTS = 16
+MAX_ACTIVE_IMAGES = 18
 MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
 CONTEXT_MARGIN = 1024
@@ -109,7 +130,7 @@ CONTEXT_MARGIN = 1024
 
 @dataclasses.dataclass
 class UsageTotals:
-  """Cumulative token usage tracker for phase telemetry."""
+  """Cumulative token & cache telemetry tracker."""
 
   calls: int = 0
   input_tokens: int = 0
@@ -138,14 +159,11 @@ class UsageTotals:
 def resolve_effort(
     model_api: str, model_name: str, configured: str = "auto"
 ) -> dict[str, str]:
-  """Resolves `reasoning_effort` parameter for the target model & gateway."""
+  """Resolves OpenAI-compat `reasoning_effort` parameter for the target model."""
   cfg = (configured or "auto").strip().lower()
   if cfg in ("none", "off"):
     return {}
   if cfg == "auto":
-    # Omit reasoning_effort for google-cloud/* so the competition gateway
-    # injects the model's true highest level (XHIGH on Gemini 4 Neon/Hydrogen,
-    # HIGH on Carbon/Argon, max on Claude/GLM).
     if model_api.startswith("google-cloud/"):
       return {}
     low = model_name.lower()
@@ -155,6 +173,29 @@ def resolve_effort(
       return {"reasoning_effort": "high"}
     return {}
   return {"reasoning_effort": cfg}
+
+
+def resolve_native_thinking_level(
+    model_api: str, model_name: str, configured: str = "auto"
+) -> str | None:
+  """Resolves Gemini native `thinking_level` (`LOW`/`MEDIUM`/`HIGH`/`XHIGH`).
+
+  In `auto` mode on `google-cloud/*`, returns `None` so `thinking_config` is
+  omitted and the evaluation gateway applies its true default (`XHIGH` on
+  Gemini 4 Neon/Hydrogen, `HIGH` on Carbon/Argon/3.8-Flash).
+  """
+  cfg = (configured or "auto").strip().lower()
+  if cfg in ("none", "off"):
+    return None
+  if cfg == "auto":
+    if model_api.startswith("google-cloud/"):
+      return None
+    low = model_name.lower()
+    if any(k in low for k in ("gemini-4", "gemini-3", "gemini-helium")):
+      return "HIGH"
+    return None
+  mapped = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH", "xhigh": "XHIGH", "max": "XHIGH"}
+  return mapped.get(cfg)
 
 
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
@@ -349,6 +390,179 @@ def chat_usage(usage: Any) -> Any:
   )
 
 
+def _strip_schema_meta(obj: Any) -> Any:
+  """Recursively removes `$schema` keys from JSON Schema dicts for Gemini."""
+  if isinstance(obj, dict):
+    return {
+        k: _strip_schema_meta(v) for k, v in obj.items() if k != "$schema"
+    }
+  if isinstance(obj, list):
+    return [_strip_schema_meta(v) for v in obj]
+  return obj
+
+
+def openai_tools_to_gemini(
+    tools_payload: list[dict[str, Any]],
+) -> list[gtypes.Tool]:
+  """Converts OpenAI function-tool schemas into a single Gemini `Tool` list."""
+  decls = []
+  for t in tools_payload:
+    fn = t.get("function") or {}
+    params = _strip_schema_meta(
+        fn.get("parameters") or {"type": "object", "properties": {}}
+    )
+    decls.append(
+        gtypes.FunctionDeclaration(
+            name=fn["name"],
+            description=(fn.get("description") or fn["name"])[:2048],
+            parameters_json_schema=params,
+        )
+    )
+  return [gtypes.Tool(function_declarations=decls)] if decls else []
+
+
+def _coalesce_native_parts(parts: list[gtypes.Part]) -> list[gtypes.Part]:
+  """Coalesces adjacent unsigned plain-text parts while preserving all others verbatim."""
+  out: list[gtypes.Part] = []
+  for p in parts:
+    is_plain_text = (
+        p.text is not None
+        and not p.thought
+        and not p.thought_signature
+        and p.function_call is None
+        and p.inline_data is None
+    )
+    if (
+        is_plain_text
+        and out
+        and out[-1].text is not None
+        and not out[-1].thought
+        and not out[-1].thought_signature
+        and out[-1].function_call is None
+        and out[-1].inline_data is None
+    ):
+      out[-1] = gtypes.Part.from_text(text=(out[-1].text or "") + (p.text or ""))
+    else:
+      out.append(p)
+  return out
+
+
+def _gemini_resolution_enum(res: str) -> gtypes.PartMediaResolutionLevel:
+  r = (res or "MEDIUM").upper()
+  if r == "LOW":
+    return gtypes.PartMediaResolutionLevel.MEDIA_RESOLUTION_LOW
+  if r == "HIGH":
+    return gtypes.PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH
+  return gtypes.PartMediaResolutionLevel.MEDIA_RESOLUTION_MEDIUM
+
+
+def messages_to_gemini_contents(
+    messages: list[dict[str, Any]],
+    *,
+    use_media_resolution: bool = True,
+) -> tuple[str, list[gtypes.Content]]:
+  """Converts conversation history into `(system_instruction, contents)`.
+
+  When a model message carries `_native_parts` (raw `gtypes.Part` objects saved
+  from Gemini), those exact parts are replayed verbatim so `thought_signature`
+  bytes are never lost or mutated.
+  """
+  sys_parts: list[str] = []
+  contents: list[gtypes.Content] = []
+  i = 0
+  n = len(messages)
+  while i < n:
+    m = messages[i]
+    role = m.get("role")
+    if role == "system":
+      if isinstance(m.get("content"), str) and m["content"]:
+        sys_parts.append(m["content"])
+      i += 1
+      continue
+
+    if role == "assistant":
+      native_parts = m.get("_native_parts")
+      if native_parts:
+        contents.append(gtypes.Content(role="model", parts=list(native_parts)))
+      else:
+        parts: list[gtypes.Part] = []
+        if m.get("content"):
+          parts.append(gtypes.Part.from_text(text=str(m["content"])))
+        for tc in m.get("tool_calls") or []:
+          fn = tc.get("function") or {}
+          try:
+            arg_obj = json.loads(fn.get("arguments") or "{}")
+          except ValueError:
+            arg_obj = {}
+          parts.append(
+              gtypes.Part.from_function_call(
+                  name=fn.get("name", ""), args=arg_obj
+              )
+          )
+        if parts:
+          contents.append(gtypes.Content(role="model", parts=parts))
+      i += 1
+      continue
+
+    if role == "tool":
+      # Group all consecutive tool results into a single user Content turn
+      # (strictly matching parallel functionCall -> parallel functionResponse).
+      fr_parts: list[gtypes.Part] = []
+      while i < n and messages[i].get("role") == "tool":
+        tm = messages[i]
+        fr_kwargs: dict[str, Any] = {
+            "name": tm.get("_tool_name") or tm.get("name") or "tool",
+            "response": {"result": str(tm.get("content") or "")},
+        }
+        cid = tm.get("_native_call_id")
+        if cid:
+          fr_kwargs["id"] = cid
+        fr_parts.append(gtypes.Part.from_function_response(**fr_kwargs))
+        i += 1
+      contents.append(gtypes.Content(role="user", parts=fr_parts))
+      continue
+
+    # role == "user"
+    content = m.get("content")
+    parts = []
+    if isinstance(content, str):
+      parts.append(gtypes.Part.from_text(text=content))
+    elif isinstance(content, list):
+      for blk in content:
+        if not isinstance(blk, dict):
+          continue
+        if blk.get("type") == "text":
+          parts.append(gtypes.Part.from_text(text=str(blk.get("text") or "")))
+        elif blk.get("type") == "image_url":
+          url = (blk.get("image_url") or {}).get("url") or ""
+          if url.startswith("data:") and ";base64," in url:
+            hdr, b64_s = url.split(";base64,", 1)
+            mime = hdr[5:] or "image/png"
+            raw = base64.b64decode(b64_s)
+            if use_media_resolution:
+              res_lvl = _gemini_resolution_enum(blk.get("_resolution", "MEDIUM"))
+              parts.append(
+                  gtypes.Part(
+                      inline_data=gtypes.Blob(mime_type=mime, data=raw),
+                      media_resolution=gtypes.PartMediaResolution(level=res_lvl),
+                  )
+              )
+            else:
+              parts.append(gtypes.Part.from_bytes(data=raw, mime_type=mime))
+    if parts:
+      # Merge consecutive user contents (e.g. tool responses + image follow-up)
+      # so Gemini always sees alternating user/model roles cleanly.
+      if contents and contents[-1].role == "user":
+        contents[-1] = gtypes.Content(
+            role="user", parts=list(contents[-1].parts or []) + parts
+        )
+      else:
+        contents.append(gtypes.Content(role="user", parts=parts))
+    i += 1
+
+  return "\n\n".join(sys_parts), contents
+
+
 class Reply:
   """Accumulates a streamed completion response and its tool calls."""
 
@@ -359,12 +573,13 @@ class Reply:
     self.usage: Any = None
     self.finish: str | None = None
     self.extra: dict[str, Any] = {}
+    self.native_parts: list[Any] = []
     self._by_index: dict[int, int] = {}
     self._by_id: dict[str, int] = {}
     self._last: int | None = None
 
   def add_call(self, part: Any) -> None:
-    """Adds one streamed tool-call delta, preserving extra_content fields."""
+    """Adds one streamed OpenAI tool-call delta, preserving extra_content."""
     index = getattr(part, "index", None)
     call_id = getattr(part, "id", None) or ""
     function = getattr(part, "function", None)
@@ -397,6 +612,7 @@ class Reply:
       key = len(self.calls)
       self.calls[key] = {
           "id": "",
+          "native_id": None,
           "name": "",
           "arguments": "",
           "extra": {},
@@ -453,6 +669,8 @@ class Reply:
       ]
     if self.reasoning:
       msg["reasoning_content"] = self.reasoning
+    if self.native_parts:
+      msg["_native_parts"] = _coalesce_native_parts(self.native_parts)
     return drop_thinking(msg, unless=signed)
 
 
@@ -490,7 +708,7 @@ def stream_error(error: Any) -> openai.OpenAIError:
 def evict_excess_images(
     messages: list[dict[str, Any]], max_images: int = MAX_ACTIVE_IMAGES
 ) -> int:
-  """Evicts oldest image_url blocks once active images exceed `max_images`."""
+  """Evicts oldest image_url blocks ONLY once active images exceed `max_images`."""
   positions: list[tuple[int, int]] = []
   for mi, m in enumerate(messages):
     content = m.get("content")
@@ -539,12 +757,13 @@ def make_image_message(images: list[tools_mod.PendingImage]) -> dict[str, Any]:
     blocks.append({
         "type": "image_url",
         "image_url": {"url": f"data:{img.mime};base64,{img.b64}"},
+        "_resolution": img.resolution,
     })
   return {"role": "user", "content": blocks}
 
 
 class ConversationRunner:
-  """Executes a tool-calling agent conversation with streaming & compaction."""
+  """Executes a tool-calling agent conversation with streaming & cache hygiene."""
 
   def __init__(
       self,
@@ -555,8 +774,10 @@ class ConversationRunner:
       model_api: str | None = None,
       model_name: str | None = None,
       effort_cfg: str = "auto",
-      max_output_tokens: int = 32000,
-      compact_at_tokens: int = 220000,
+      max_output_tokens: int = 65536,
+      compact_at_tokens: int = 620000,
+      max_active_images: int = MAX_ACTIVE_IMAGES,
+      use_native_gemini: bool = True,
       read_only: bool = False,
       phase_name: str = "worker",
   ):
@@ -564,19 +785,12 @@ class ConversationRunner:
     self.suite = suite
     self.model_api = model_api or os.environ.get("MODEL_API", "")
     self.model = model_name or os.environ.get("MODEL_NAME", "")
-    self.client = client or openai.AsyncOpenAI(
-        base_url=os.environ.get("MODEL_BASE_URL"),
-        api_key=os.environ.get("MODEL_API_KEY") or "none",
-        max_retries=0,
-        timeout=900,
-    )
-    self.cache_mark = "claude" in self.model.lower()
     self.read_only = read_only
     self.phase_name = phase_name
-    self.effort = resolve_effort(self.model_api, self.model, effort_cfg)
     self.output_ceiling = max_output_tokens
     self.max_output = max_output_tokens
     self.compact_threshold = compact_at_tokens
+    self.max_active_images = max(2, int(max_active_images))
     self.context_window: int | None = None
     self.token_limit = "max_completion_tokens"
     self.responses = self.model.lower().startswith(RESPONSES_MODELS)
@@ -584,9 +798,71 @@ class ConversationRunner:
     self.prompt_tokens = 0
     self.usage_totals = UsageTotals()
     self.turns = 0
+    self._prefix_hash_logged: str | None = None
+
+    # Select native Gemini API transport automatically on Gemini models when
+    # GOOGLE_GEMINI_BASE_URL & GEMINI_API_KEY are configured and no mock
+    # OpenAI client was injected.
+    gemini_url = os.environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    self.use_native_gemini = (
+        bool(use_native_gemini)
+        and client is None
+        and bool(gemini_url)
+        and bool(gemini_key)
+        and "gemini" in self.model.lower()
+    )
+    self.native_client: genai.Client | None = None
+    self.native_thinking_level: str | None = None
+    self.native_media_resolution = True
+    if self.use_native_gemini:
+      self.native_client = genai.Client(
+          api_key=gemini_key,
+          http_options=gtypes.HttpOptions(
+              base_url=gemini_url.rstrip("/"),
+              timeout=1_200_000,  # 20 min read timeout for long XHIGH thoughts
+          ),
+      )
+      self.native_thinking_level = resolve_native_thinking_level(
+          self.model_api, self.model, effort_cfg
+      )
+
+    self._owns_client = client is None
+    self.client = client or openai.AsyncOpenAI(
+        base_url=os.environ.get("MODEL_BASE_URL"),
+        api_key=os.environ.get("MODEL_API_KEY") or "none",
+        max_retries=0,
+        timeout=1200,
+    )
+    self.cache_mark = "claude" in self.model.lower()
+    self.effort = resolve_effort(self.model_api, self.model, effort_cfg)
+
+  async def close(self) -> None:
+    """Closes owned async HTTP clients to prevent socket leaks across tasks."""
+    if self.native_client is not None:
+      try:
+        await self.native_client.aio.aclose()
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+    if self._owns_client and hasattr(self.client, "close"):
+      try:
+        await self.client.close()
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
 
   def active_tools(self) -> list[dict[str, Any]]:
     return self.suite.schemas(read_only=self.read_only)
+
+  def _prefix_fingerprint(self, tools_payload: list[dict[str, Any]]) -> str:
+    sys_txt = ""
+    if self.messages and self.messages[0].get("role") == "system":
+      sys_txt = str(self.messages[0].get("content") or "")
+    blob = (
+        f"lvl={self.native_thinking_level or self.effort}|"
+        f"{sys_txt[:4096]}|"
+        f"{json.dumps(tools_payload, sort_keys=True)[:4096]}"
+    )
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:12]
 
   async def run_loop(
       self,
@@ -610,7 +886,9 @@ class ConversationRunner:
       step_turns += 1
       self.turns += 1
       try:
-        reply = await self.complete(reserve=reserve_sec, head=head if update_final else None)
+        reply = await self.complete(
+            reserve=reserve_sec, head=head if update_final else None
+        )
       except OutOfTime:
         return await self.wrap_up(
             "Time is almost up and the model stopped answering.", reserve_sec
@@ -619,7 +897,7 @@ class ConversationRunner:
         return await self.wrap_up("Time is almost up for this phase.", reserve_sec)
 
       arguments = [parse_arguments(c) for c in reply.calls.values()]
-      if reply.text or reply.calls:
+      if reply.text or reply.calls or reply.native_parts:
         self.messages.append(reply.message())
       text = visible(head + reply.text)
       if update_final and text:
@@ -644,7 +922,7 @@ class ConversationRunner:
             "role": "user",
             "content": (
                 "Continue the task; when finished, reply with your concise"
-                " summary."
+                " final summary."
             ),
         })
         continue
@@ -667,18 +945,23 @@ class ConversationRunner:
         self.messages.append({
             "role": "tool",
             "tool_call_id": call["id"],
+            "_tool_name": call["name"],
+            "_native_call_id": call.get("native_id"),
             "content": result,
         })
 
       left = self.session.time_left()
       if left is not None:
         rem_min = max(0, int((left - reserve_sec) // 60))
-        self.messages[-1]["content"] += f"\n[{rem_min} minutes left in phase]"
+        self.messages[-1]["content"] += (
+            f"\n[STATE: turn={self.turns} | phase={self.phase_name} |"
+            f" time_left={rem_min}m]"
+        )
 
       pending_imgs = self.suite.drain_images()
       if pending_imgs and self.suite.vision_supported:
         self.messages.append(make_image_message(pending_imgs))
-        evicted = evict_excess_images(self.messages, MAX_ACTIVE_IMAGES)
+        evicted = evict_excess_images(self.messages, self.max_active_images)
         if evicted:
           await self.session.log(
               f"{self.phase_name}: evicted {evicted} older image(s) from context"
@@ -707,7 +990,13 @@ class ConversationRunner:
           tool_choice="none", reserve=call_reserve, head=""
       )
       text = visible(reply.text)
-    except (CutOff, openai.OpenAIError, OutOfTime):
+    except (
+        CutOff,
+        openai.OpenAIError,
+        genai_errors.APIError,
+        OutOfTime,
+        *_TRANSIENT_TRANSPORT_ERRORS,
+    ):
       text = ""
     return text or self.session.final_message
 
@@ -717,7 +1006,7 @@ class ConversationRunner:
       reserve: float = 0.0,
       head: str | None = None,
   ) -> Reply:
-    """Streams one model completion with retries and 400-error self-remedy."""
+    """Streams one model completion with resilient 429/503 retries & 400 self-heal."""
     waits = iter(RETRY_WAITS)
     while True:
       try:
@@ -726,42 +1015,63 @@ class ConversationRunner:
           raise StreamCut("the stream ended without a finish reason")
         await self.record(reply)
         return reply
+      except genai_errors.ClientError as exc:
+        code = getattr(exc, "code", None) or 400
+        if code == 400 and await self.remedy(str(exc), reserve):
+          continue
+        if code not in (408, 409, 429):
+          raise
+        failure: BaseException = exc
+      except genai_errors.ServerError as exc:
+        failure = exc
       except openai.APIStatusError as exc:
         if exc.status_code == 400 and await self.remedy(str(exc), reserve):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
-        failure: Exception = exc
+        failure = exc
       except StreamBadRequest as exc:
         if await self.remedy(str(exc), reserve):
           continue
         raise
-      except (openai.APIError, StreamCut) as exc:
+      except (
+          openai.APIError,
+          genai_errors.APIError,
+          StreamCut,
+          *_TRANSIENT_TRANSPORT_ERRORS,
+      ) as exc:
         failure = exc
 
-      wait = next(waits, None)
-      if wait is None:
+      base_wait = next(waits, None)
+      if base_wait is None:
         raise failure
+      wait = base_wait + random.uniform(0.0, min(4.0, base_wait * 0.15))
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
             f"{self.phase_name}: model failed ({str(failure)[:250]}); no time"
-            f" to wait {wait}s"
+            f" to wait {wait:.0f}s"
         )
         raise OutOfTime(str(failure)[:250]) from failure
       await self.session.log(
           f"{self.phase_name}: model failed ({str(failure)[:250]}); retrying"
-          f" in {wait}s"
+          f" in {wait:.1f}s"
       )
       await asyncio.sleep(wait)
 
   async def remedy(self, error: str, reserve: float) -> bool:
     """Self-heals common HTTP 400 errors so the run never crashes on 400."""
+    if self.use_native_gemini and self.native_media_resolution and "media_resolution" in error.lower():
+      self.native_media_resolution = False
+      await self.session.log(
+          f"{self.phase_name}: endpoint rejected part media_resolution; retrying without it"
+      )
+      return True
     if VISION_UNSUPPORTED.search(error):
       if strip_all_images(self.messages):
         self.suite.vision_supported = False
         await self.session.log(
-            f"{self.phase_name}: endpoint rejected image_url; falling back to"
+            f"{self.phase_name}: endpoint rejected image input; falling back to"
             " text-only mode"
         )
         return True
@@ -787,14 +1097,15 @@ class ConversationRunner:
     )
 
   def use_responses(self, error: str) -> bool:
-    if self.responses or not RESPONSES_ONLY.search(error):
+    if self.use_native_gemini or self.responses or not RESPONSES_ONLY.search(error):
       return False
     self.responses = True
     return True
 
   def use_max_tokens(self, error: str) -> bool:
     if (
-        self.token_limit != "max_completion_tokens"
+        self.use_native_gemini
+        or self.token_limit != "max_completion_tokens"
         or "max_completion_tokens" not in error
         or not UNSUPPORTED.search(error)
     ):
@@ -803,10 +1114,15 @@ class ConversationRunner:
     return True
 
   def drop_effort(self, error: str) -> bool:
-    if not self.effort or not re.search(r"reasoning[._]effort|thinking", error, re.I):
+    if not re.search(r"reasoning[._]effort|thinking", error, re.I):
       return False
-    self.effort = {}
-    return True
+    if self.use_native_gemini and self.native_thinking_level is not None:
+      self.native_thinking_level = None
+      return True
+    if self.effort:
+      self.effort = {}
+      return True
+    return False
 
   def shrink_output(self, error: str) -> bool:
     if UNSUPPORTED.search(error):
@@ -868,11 +1184,102 @@ class ConversationRunner:
   def estimate_prompt_tokens(self) -> int:
     return (
         sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
+            len(
+                json.dumps(
+                    {
+                        k: v
+                        for k, v in m.items()
+                        if k not in ("output_items", "_native_parts")
+                    },
+                    default=str,
+                )
+            )
             for m in self.messages
         )
         // 4
     )
+
+  async def _stream_native_gemini(
+      self,
+      reply: Reply,
+      messages: list[dict[str, Any]],
+      tools_payload: list[dict[str, Any]],
+      tool_choice: str,
+  ) -> None:
+    """Streams one turn via native `google-genai` preserving thought signatures."""
+    assert self.native_client is not None
+    sys_instruction, contents = messages_to_gemini_contents(
+        messages, use_media_resolution=self.native_media_resolution
+    )
+    cfg_kwargs: dict[str, Any] = {
+        "max_output_tokens": self.max_output,
+    }
+    if sys_instruction:
+      cfg_kwargs["system_instruction"] = sys_instruction
+    if tools_payload and tool_choice != "none":
+      cfg_kwargs["tools"] = openai_tools_to_gemini(tools_payload)
+    elif tools_payload and tool_choice == "none":
+      cfg_kwargs["tools"] = openai_tools_to_gemini(tools_payload)
+      cfg_kwargs["tool_config"] = gtypes.ToolConfig(
+          function_calling_config=gtypes.FunctionCallingConfig(mode="NONE")
+      )
+    if self.native_thinking_level is not None:
+      cfg_kwargs["thinking_config"] = gtypes.ThinkingConfig(
+          thinking_level=self.native_thinking_level
+      )
+    cfg = gtypes.GenerateContentConfig(**cfg_kwargs)
+    stream = await self.native_client.aio.models.generate_content_stream(
+        model=self.model,
+        contents=contents,
+        config=cfg,
+    )
+    usage_meta = None
+    async for chunk in stream:
+      if chunk.usage_metadata:
+        usage_meta = chunk.usage_metadata
+      if not chunk.candidates:
+        continue
+      cand = chunk.candidates[0]
+      if cand.finish_reason is not None:
+        fr = str(cand.finish_reason).upper()
+        if "MAX_TOKENS" in fr:
+          reply.finish = "length"
+        elif "SAFETY" in fr or "RECITATION" in fr:
+          reply.finish = "content_filter"
+        else:
+          reply.finish = "stop"
+      if cand.content and cand.content.parts:
+        for p in cand.content.parts:
+          reply.native_parts.append(p)
+          if p.function_call is not None:
+            fc = p.function_call
+            idx = len(reply.calls)
+            cid = fc.id or f"call_{idx}_{len(messages)}"
+            reply.calls[idx] = {
+                "id": cid,
+                "native_id": fc.id,
+                "name": fc.name or "",
+                "arguments": json.dumps(fc.args or {}, ensure_ascii=False),
+                "extra": {},
+                "function_extra": {},
+            }
+          elif p.text:
+            if p.thought:
+              reply.reasoning += p.text
+            else:
+              reply.text += p.text
+    if reply.calls and reply.finish == "stop":
+      reply.finish = "tool_calls"
+    if usage_meta is not None:
+      inp = int(getattr(usage_meta, "prompt_token_count", 0) or 0)
+      cached = int(getattr(usage_meta, "cached_content_token_count", 0) or 0)
+      cand_out = int(getattr(usage_meta, "candidates_token_count", 0) or 0)
+      think_out = int(getattr(usage_meta, "thoughts_token_count", 0) or 0)
+      reply.usage = types.SimpleNamespace(
+          prompt_tokens=inp,
+          completion_tokens=cand_out + think_out,
+          prompt_tokens_details=types.SimpleNamespace(cached_tokens=cached),
+      )
 
   async def stream(
       self,
@@ -887,13 +1294,37 @@ class ConversationRunner:
     reply = Reply()
     tools_payload = self.active_tools()
 
+    fp = self._prefix_fingerprint(tools_payload)
+    if self._prefix_hash_logged != fp:
+      await self.session.log(
+          f"{self.phase_name}: transport={'native-gemini' if self.use_native_gemini else 'openai'}"
+          f" prefix_sha256={fp} tools={len(tools_payload)}"
+      )
+      self._prefix_hash_logged = fp
+
     async def read() -> None:
+      if self.use_native_gemini:
+        await self._stream_native_gemini(reply, messages, tools_payload, tool_choice)
+        return
       if self.responses:
         await self.respond(reply, messages, tools_payload, tool_choice)
         return
+      # Strip private keys before sending to OpenAI-compatible servers
+      clean_msgs = [
+          {k: v for k, v in m.items() if not k.startswith("_")}
+          for m in messages
+      ]
+      for m in clean_msgs:
+        if isinstance(m.get("content"), list):
+          m["content"] = [
+              {k: v for k, v in blk.items() if not k.startswith("_")}
+              if isinstance(blk, dict)
+              else blk
+              for blk in m["content"]
+          ]
       kwargs: dict[str, Any] = {
           "model": self.model,
-          "messages": marked(messages, self.cache_mark),
+          "messages": marked(clean_msgs, self.cache_mark),
           "stream": True,
           "stream_options": {"include_usage": True},
           **self.effort,
@@ -993,6 +1424,7 @@ class ConversationRunner:
           if item.get("type") == "function_call":
             reply.calls[len(reply.calls)] = {
                 "id": item.get("call_id") or "",
+                "native_id": None,
                 "name": item.get("name") or "",
                 "arguments": item.get("arguments") or "",
                 "extra": {},
@@ -1031,8 +1463,8 @@ class ConversationRunner:
     return [m for m in self.messages[last:] if m["role"] == "tool"]
 
   async def compact(self, force: bool = False, reserve: float = 0.0) -> bool:
-    """Compacts conversation history without breaking tool pairs or thinking."""
-    evict_excess_images(self.messages, 2)
+    """Milestone compaction strictly at completed turn boundaries."""
+    evict_excess_images(self.messages, 4)
     unread = {id(m) for m in self.unread()}
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
@@ -1044,11 +1476,11 @@ class ConversationRunner:
     for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
       if force and self.context_window and size <= self.compact_at():
         break
-      if isinstance(m.get("content"), str) and len(m["content"]) > 600 and id(m) not in unread:
-        size -= (len(m["content"]) - 400) // 4
+      if isinstance(m.get("content"), str) and len(m["content"]) > 800 and id(m) not in unread:
+        size -= (len(m["content"]) - 500) // 4
         m["content"] = (
-            m["content"][:400]
-            + "\n[... trimmed to save context; re-read if needed ...]"
+            m["content"][:500]
+            + "\n[... trimmed during milestone compaction; re-read if needed ...]"
         )
         cuts.append(n)
     if cuts:
@@ -1075,7 +1507,7 @@ class ConversationRunner:
           "none",
           reserve,
       )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+    except (openai.APIError, genai_errors.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
           f"{self.phase_name}: compaction summary failed ({str(exc)[:200]})"
       )
