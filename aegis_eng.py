@@ -650,6 +650,136 @@ def _ifc_worker(
         + "; ".join(clearance_clashes[:8])
     )
 
+  # 5b. Generic 2D linear/curve network extraction (IFC curve products + JSON
+  # polyline property sets) and interior-crossing checks against solid footprints.
+  linear_paths: list[dict[str, Any]] = []
+  try:
+    import json as _json  # pylint: disable=g-import-not-at-top
+    import ifcopenshell.util.placement as _ifc_place  # pylint: disable=g-import-not-at-top
+    from shapely.geometry import LineString as _LineString, box as _sbox  # pylint: disable=g-import-not-at-top
+
+    solid_ids = {a["id"] for a in aabbs}
+    # Check non-solid IFC products carrying IfcPolyline / IfcIndexedPolyCurve
+    for prod in model.by_type("IfcProduct"):
+      if prod.id() in solid_ids:
+        continue
+      rep = getattr(prod, "Representation", None)
+      if not rep or not getattr(rep, "Representations", None):
+        continue
+      mat4 = None
+      if getattr(prod, "ObjectPlacement", None) is not None:
+        try:
+          mat4 = _ifc_place.get_local_placement(prod.ObjectPlacement)
+        except Exception:  # pylint: disable=broad-exception-caught
+          mat4 = None
+      for sr in rep.Representations:
+        for it in (sr.Items or []):
+          pts_2d: list[tuple[float, float]] = []
+          if it.is_a("IfcPolyline") and getattr(it, "Points", None):
+            for cp in it.Points:
+              c = list(cp.Coordinates)
+              if len(c) >= 2:
+                pts_2d.append((float(c[0]), float(c[1])))
+          elif it.is_a("IfcIndexedPolyCurve") and getattr(it, "Points", None):
+            cl = getattr(it.Points, "CoordList", None) or []
+            for c in cl:
+              if len(c) >= 2:
+                pts_2d.append((float(c[0]), float(c[1])))
+          if len(pts_2d) >= 2:
+            world_pts = []
+            for x, y in pts_2d:
+              if mat4 is not None:
+                v = mat4 @ np.array([x, y, 0.0, 1.0], dtype=np.float64)
+                world_pts.append((float(v[0]) * unit_scale, float(v[1]) * unit_scale))
+              else:
+                world_pts.append((x * unit_scale, y * unit_scale))
+            linear_paths.append({
+                "id": getattr(prod, "Name", None) or f"{prod.is_a()}#{prod.id()}",
+                "kind": prod.is_a(),
+                "width_m": 0.0,
+                "pts": world_pts,
+            })
+
+    # Also inspect structured JSON coordinate arrays stored in IfcPropertySingleValue
+    def _extract_json_lines(obj: Any) -> None:
+      if isinstance(obj, dict):
+        for k in ("geom", "coords", "points", "polyline", "path"):
+          v = obj.get(k)
+          if (
+              isinstance(v, list)
+              and len(v) >= 2
+              and all(
+                  isinstance(p, (list, tuple))
+                  and len(p) >= 2
+                  and isinstance(p[0], (int, float))
+                  and isinstance(p[1], (int, float))
+                  for p in v
+              )
+          ):
+            linear_paths.append({
+                "id": str(obj.get("id") or obj.get("name") or f"path_{len(linear_paths)}"),
+                "kind": str(obj.get("type") or obj.get("kind") or "network"),
+                "width_m": float(obj.get("width_m") or obj.get("width") or 0.0),
+                "pts": [(float(p[0]), float(p[1])) for p in v],
+            })
+            return
+        for val in obj.values():
+          _extract_json_lines(val)
+      elif isinstance(obj, list):
+        for item in obj:
+          _extract_json_lines(item)
+
+    for pv in model.by_type("IfcPropertySingleValue"):
+      nv = getattr(pv, "NominalValue", None)
+      raw_val = getattr(nv, "wrappedValue", None) if nv is not None else None
+      if isinstance(raw_val, str) and "{" in raw_val and "[" in raw_val and len(raw_val) <= 2_000_000:
+        try:
+          parsed = _json.loads(raw_val)
+          _extract_json_lines(parsed)
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass
+
+    # Check linear paths crossing interior of solid footprints (buildings/solids)
+    path_crossings: list[str] = []
+    if linear_paths and aabbs:
+      solid_boxes = []
+      for a in aabbs:
+        mn, mx = a["min"], a["max"]
+        if (mx[0] - mn[0]) > 0.5 and (mx[1] - mn[1]) > 0.5:
+          # Shrink by 0.15m so endpoint connections to building edges do not false-alarm
+          inset = min(0.15, (mx[0] - mn[0]) * 0.1, (mx[1] - mn[1]) * 0.1)
+          solid_boxes.append(
+              (a, _sbox(mn[0] + inset, mn[1] + inset, mx[0] - inset, mx[1] - inset))
+          )
+      for lp in linear_paths:
+        try:
+          line = _LineString(lp["pts"])
+          if not line.is_valid or line.length < 1e-3:
+            continue
+          w = float(lp.get("width_m") or 0.0)
+          geom = line.buffer(w / 2.0, cap_style=2) if w > 0.0 else line
+          for a, poly in solid_boxes:
+            if geom.intersects(poly):
+              inter = geom.intersection(poly)
+              # Report real interior crossing (not microscopic endpoint graze)
+              crossed = (inter.area > 0.25) if w > 0.0 else (inter.length > 0.25)
+              if crossed:
+                path_crossings.append(
+                    f"{lp['kind']}({lp['id']}) crosses {a['type']}({a['name'] or a['id']})"
+                )
+        except Exception:  # pylint: disable=broad-exception-caught
+          continue
+      info.append(f"2D linear paths/networks checked: {len(linear_paths)}")
+      if path_crossings:
+        issues.append(
+            f"FAIL: {len(path_crossings)} linear path crossing(s) through solid"
+            " footprint(s): " + "; ".join(path_crossings[:12])
+        )
+      else:
+        info.append("2D linear path-vs-solid crossings: 0")
+  except Exception as exc:  # pylint: disable=broad-exception-caught
+    warnings.append(f"WARN: IFC linear path check skipped ({exc})")
+
   # 6. Optional crisp 2D Plan (XY) + Elevation (XZ) verification PNG render
   rendered = False
   if render_png_path and aabbs:
@@ -663,21 +793,57 @@ def _ifc_worker(
           "IfcBeam": "#666666",
           "IfcWall": "#888888",
           "IfcSlab": "#CCCCCC",
+          "IfcBuilding": "#4c78a8",
           "IfcPipeSegment": "#1f77b4",
           "IfcCableCarrierSegment": "#ff7f0e",
           "IfcDuctSegment": "#2ca02c",
       }
+      label_solids = len(aabbs) <= 40
       for a in aabbs[:2000]:
         mn, mx = a["min"], a["max"]
         color = palette.get(a["type"], "#9467bd")
-        alpha = 0.25 if a["type"] in ("IfcSlab", "IfcWall") else 0.7
+        alpha = 0.25 if a["type"] in ("IfcSlab", "IfcWall") else 0.55
+        w_x = max(mx[0] - mn[0], 0.05)
+        w_y = max(mx[1] - mn[1], 0.05)
+        w_z = max(mx[2] - mn[2], 0.05)
         ax_xy.add_patch(
-            Rectangle((mn[0], mn[1]), max(mx[0] - mn[0], 0.05), max(mx[1] - mn[1], 0.05),
-                      facecolor=color, edgecolor="black", linewidth=0.3, alpha=alpha)
+            Rectangle((mn[0], mn[1]), w_x, w_y,
+                      facecolor=color, edgecolor="black", linewidth=0.6, alpha=alpha)
         )
+        if label_solids and a.get("name"):
+          ax_xy.text(
+              (mn[0] + mx[0]) / 2.0,
+              (mn[1] + mx[1]) / 2.0,
+              str(a["name"])[:16],
+              ha="center",
+              va="center",
+              fontsize=7,
+              fontweight="bold",
+              color="black",
+          )
         ax_xz.add_patch(
-            Rectangle((mn[0], mn[2]), max(mx[0] - mn[0], 0.05), max(mx[2] - mn[2], 0.05),
-                      facecolor=color, edgecolor="black", linewidth=0.3, alpha=alpha)
+            Rectangle((mn[0], mn[2]), w_x, w_z,
+                      facecolor=color, edgecolor="black", linewidth=0.4, alpha=alpha)
+        )
+      for lp in linear_paths[:100]:
+        xs = [p[0] for p in lp["pts"]]
+        ys = [p[1] for p in lp["pts"]]
+        is_road = "road" in str(lp.get("kind", "")).lower() or float(lp.get("width_m") or 0) >= 2.0
+        ax_xy.plot(
+            xs,
+            ys,
+            color="#d62728" if is_road else "#2ca02c",
+            linewidth=2.2 if is_road else 1.2,
+            linestyle="-" if is_road else "--",
+            alpha=0.85,
+        )
+        mid = len(xs) // 2
+        ax_xy.text(
+            xs[mid],
+            ys[mid],
+            str(lp["id"])[:14],
+            fontsize=6,
+            color="#8b0000" if is_road else "#006400",
         )
       ax_xy.autoscale()
       ax_xy.set_aspect("equal", adjustable="datalim")

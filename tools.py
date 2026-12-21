@@ -1444,9 +1444,12 @@ class ToolSuite:
       eff_timeout = min(eff_timeout, max(5, int(left - self.finish_margin)))
 
     with tempfile.TemporaryDirectory(prefix="aegis-serve-py-") as td:
+      td_real = os.path.realpath(td)
       staged: list[str] = []
+      initial_files: dict[str, tuple[int, float]] = {}
       for inp in input_paths or []:
-        full = self.resolve(str(inp))
+        inp_s = str(inp)
+        full = self.resolve(inp_s)
         res = await self.session.read_result(full)
         if not res.get("ok"):
           return f"error: failed to stage input {full}: {res.get('error')}"
@@ -1456,6 +1459,17 @@ class ToolSuite:
               " it inside the task container with `bash`."
           )
         raw = base64.b64decode(res.get("content_b64") or "")
+        # Stage at relative path (if safe relative) AND basename so either
+        # `open("sub/file.ifc")` or `open("file.ifc")` works cleanly.
+        rel_clean = posixpath.normpath(inp_s.lstrip("/"))
+        written_targets: list[str] = []
+        if rel_clean and not rel_clean.startswith("..") and "/" in rel_clean:
+          rel_dst = os.path.realpath(os.path.join(td, rel_clean))
+          if rel_dst.startswith(td_real + os.sep):
+            os.makedirs(os.path.dirname(rel_dst), exist_ok=True)
+            with open(rel_dst, "wb") as fh:
+              fh.write(raw)
+            written_targets.append(rel_clean)
         base = posixpath.basename(full) or "input.bin"
         dst = os.path.join(td, base)
         if os.path.exists(dst):
@@ -1463,7 +1477,14 @@ class ToolSuite:
           dst = os.path.join(td, f"{stem}_{len(staged)}{ext}")
         with open(dst, "wb") as fh:
           fh.write(raw)
-        staged.append(os.path.basename(dst))
+        written_targets.append(os.path.basename(dst))
+        staged.append(written_targets[0])
+
+      for dp, _, fns in os.walk(td):
+        for fn in fns:
+          fp = os.path.join(dp, fn)
+          st = os.stat(fp)
+          initial_files[os.path.relpath(fp, td)] = (st.st_size, st.st_mtime)
 
       script_path = os.path.join(td, "_aegis_script.py")
       with open(script_path, "w", encoding="utf-8") as fh:
@@ -1504,11 +1525,12 @@ class ToolSuite:
 
       rc, output, timed_out = await asyncio.to_thread(_run)
 
+      copied_locals: set[str] = set()
       written_notes: list[str] = []
       if not read_only and isinstance(output_files, dict) and rc == 0:
         for local_name, container_dest in output_files.items():
           local_path = os.path.realpath(os.path.join(td, str(local_name)))
-          if not local_path.startswith(os.path.realpath(td) + os.sep):
+          if not local_path.startswith(td_real + os.sep):
             written_notes.append(f"SKIP unsafe output path {local_name!r}")
             continue
           if not os.path.isfile(local_path) or os.path.islink(local_path):
@@ -1523,6 +1545,7 @@ class ToolSuite:
             continue
           dest_full = self.resolve(str(container_dest))
           await self.session.write_file(dest_full, out_bytes)
+          copied_locals.add(os.path.relpath(local_path, td))
           written_notes.append(
               f"wrote {dest_full} ({len(out_bytes):,} bytes)"
           )
@@ -1532,10 +1555,11 @@ class ToolSuite:
         for img_name in inspect_images[:4]:
           lp = os.path.realpath(os.path.join(td, str(img_name)))
           if (
-              lp.startswith(os.path.realpath(td) + os.sep)
+              lp.startswith(td_real + os.sep)
               and os.path.isfile(lp)
               and not os.path.islink(lp)
           ):
+            copied_locals.add(os.path.relpath(lp, td))
             with open(lp, "rb") as fh:
               raw_img = fh.read()
             out_mime, b64, (w, h) = await asyncio.to_thread(
@@ -1551,11 +1575,35 @@ class ToolSuite:
             )
             attached_imgs += 1
 
+      # Warn if the script created/modified files in scratch that were NOT
+      # listed in `output_files` (prevents silent lost deliverables!).
+      uncopied: list[str] = []
+      if not read_only and rc == 0:
+        for dp, _, fns in os.walk(td):
+          for fn in sorted(fns):
+            if fn == "_aegis_script.py" or "__pycache__" in dp:
+              continue
+            fp = os.path.join(dp, fn)
+            relp = os.path.relpath(fp, td)
+            if relp in copied_locals:
+              continue
+            st = os.stat(fp)
+            prev = initial_files.get(relp)
+            if prev is None or prev != (st.st_size, st.st_mtime):
+              uncopied.append(relp)
+
     header = f"serve_python exit code {rc}" + (" (timed out)" if timed_out else "")
     if staged:
       header += f" | staged={staged}"
     if written_notes:
       header += "\nOutputs: " + "; ".join(written_notes)
+    if uncopied:
+      header += (
+          "\nWARNING: file(s) created/modified in serve_python scratch were NOT"
+          f" copied to the task container: {uncopied[:8]}. Pass"
+          ' `output_files={"scratch_file": "container/dest/path"}` to persist'
+          " deliverables!"
+      )
     if attached_imgs:
       header += f"\nAttached {attached_imgs} verification image(s)."
     raw_out = f"{header}\n{output.strip() or '(no output)'}"

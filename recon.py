@@ -43,8 +43,10 @@ SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache"}
 REV_TOKENS = ("rev", "superseded", "addendum", "final", "draft", "v1", "v2", "v3", "revised", "r1", "r2")
 
 files = []
+seen_real = set()
 ext_counts = {}
 rev_hits = []
+py_helpers = []
 total_bytes = 0
 max_files = 400
 
@@ -56,6 +58,10 @@ for root in roots:
                 continue
             fpath = os.path.join(dirpath, fname)
             try:
+                rpath = os.path.realpath(fpath)
+                if rpath in seen_real:
+                    continue
+                seen_real.add(rpath)
                 st = os.stat(fpath)
             except OSError:
                 continue
@@ -63,6 +69,8 @@ for root in roots:
             total_bytes += size
             ext = os.path.splitext(fname)[1].lower() or "(none)"
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
+            if ext == ".py":
+                py_helpers.append(fpath)
             low = fpath.lower()
             if any(tok in low for tok in REV_TOKENS):
                 rev_hits.append(fpath)
@@ -89,6 +97,7 @@ out = {
     "ext_counts": ext_counts,
     "files": files,
     "rev_hits": rev_hits[:40],
+    "py_helpers": py_helpers[:20],
     "installed_pkgs": installed_pkgs,
     "installed_bins": installed_bins,
 }
@@ -123,12 +132,13 @@ def format_recon(data: dict[str, Any]) -> str:
   ext_counts = data.get("ext_counts") or {}
   files = data.get("files") or []
   rev_hits = data.get("rev_hits") or []
+  py_helpers = data.get("py_helpers") or []
   pkgs = data.get("installed_pkgs") or []
   bins = data.get("installed_bins") or []
 
   lines = [
       "## Pre-Flight Environment Recon (Read-Only)",
-      f"- Scanned roots: {', '.join(roots)} | Files: {file_count}"
+      f"- Scanned roots: {', '.join(roots)} | Unique files: {file_count}"
       f" ({_human_size(total_bytes)})",
   ]
   if ext_counts:
@@ -140,6 +150,11 @@ def format_recon(data: dict[str, Any]) -> str:
     lines.append(f"- Installed Python packages: {', '.join(pkgs)}")
   if bins:
     lines.append(f"- Installed CLI tools: {', '.join(bins)}")
+  if py_helpers:
+    lines.append(
+        "- Provided Python scripts/helpers in workspace (inspect in Phase 1): "
+        + ", ".join(py_helpers[:12])
+    )
   if rev_hits:
     lines.append(
         f"- Potential revision/superseded paths ({len(rev_hits)} shown —"
