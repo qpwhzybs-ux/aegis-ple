@@ -52,6 +52,7 @@ import tools as tools_mod
 
 _transport_errs: list[type[BaseException]] = [ConnectionError]
 for _mod_name, _attr_name in (
+    ("httpx2", "HTTPError"),
     ("httpx", "HTTPError"),
     ("aiohttp", "ClientError"),
 ):
@@ -1043,9 +1044,21 @@ class ConversationRunner:
         failure = exc
 
       base_wait = next(waits, None)
+      err_str = str(failure)
+      if re.search(r"requests per day|PerDay|retry in \d+h", err_str, re.I):
+        await self.session.log(
+            f"{self.phase_name}: daily quota exhausted ({err_str[:220]});"
+            " stopping retries"
+        )
+        raise failure
       if base_wait is None:
         raise failure
-      wait = base_wait + random.uniform(0.0, min(4.0, base_wait * 0.15))
+      hint_m = re.search(r"retry in (\d+(?:\.\d+)?)s", err_str, re.I)
+      if hint_m:
+        suggested = min(180.0, float(hint_m.group(1)) + 1.5)
+        wait = max(base_wait, suggested) + random.uniform(0.0, 2.0)
+      else:
+        wait = base_wait + random.uniform(0.0, min(4.0, base_wait * 0.15))
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(

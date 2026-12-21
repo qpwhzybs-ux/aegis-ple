@@ -596,8 +596,10 @@ class ToolSuite:
     lines = [
         "## Task MCP Directory (Progressive Discovery — use `mcp_find` & `mcp_call`)",
         "Check correspondence/email/tracker servers FIRST for late addenda or"
-        " required app actions. For reading/writing local PDFs/XLSX/DOCX files,"
-        " prefer native Python/bash over MCP file tools.",
+        " required app actions. Use `mcp_find` to view parameter schemas, then"
+        " `mcp_call` (zero-arg tools can be called directly with `arguments={}`)."
+        " For reading/writing local PDFs/XLSX/DOCX files, prefer native"
+        " Python/bash over MCP file tools.",
     ]
     for srv, entries in grouped.items():
       shown = entries[:25]
