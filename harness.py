@@ -197,11 +197,25 @@ print(json.dumps(out))
 
     modified = info.get("modified") or []
     disk_lines = []
-    if modified:
+    deliverable_rows = []
+    script_rows = []
+    for fp, sz, is_link in modified[:50]:
+      tag = " [SYMLINK!]" if is_link else ""
+      row = f"- `{fp}` ({sz:,} bytes){tag}"
+      if fp.lower().endswith((".py", ".sh", ".pyc")) and "/output/" not in fp:
+        script_rows.append(row)
+      else:
+        deliverable_rows.append(row)
+    if deliverable_rows:
       disk_lines.append("## Deliverables / Files Created or Modified On Disk")
-      for fp, sz, is_link in modified[:50]:
-        tag = " [SYMLINK!]" if is_link else ""
-        disk_lines.append(f"- `{fp}` ({sz:,} bytes){tag}")
+      disk_lines.extend(deliverable_rows)
+    if script_rows:
+      disk_lines.append(
+          "\n## Newly Created Scripts in Workspace (DO NOT import/trust as"
+          " ground truth; flag stray non-deliverable scripts as hygiene"
+          " defects)"
+      )
+      disk_lines.extend(script_rows)
     disk_md = "\n".join(disk_lines)
 
     contract_failed = False
