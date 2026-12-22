@@ -953,10 +953,17 @@ class ConversationRunner:
 
       left = self.session.time_left()
       if left is not None:
-        rem_min = max(0, int((left - reserve_sec) // 60))
+        rem_sec = max(0.0, left - reserve_sec)
+        rem_min = int(rem_sec // 60)
+        urgent = (
+            " | URGENT: phase deadline imminent — write, recalculate, and"
+            " audit ALL required deliverables on disk NOW!"
+            if rem_sec <= 180.0 and not self.read_only
+            else ""
+        )
         self.messages[-1]["content"] += (
             f"\n[STATE: turn={self.turns} | phase={self.phase_name} |"
-            f" time_left={rem_min}m]"
+            f" time_left={rem_min}m{urgent}]"
         )
 
       pending_imgs = self.suite.drain_images()

@@ -41,10 +41,10 @@ from PIL import Image, ImageDraw
 import pymupdf
 import taskbridge
 
-TOOL_RESULT_CHARS = 24_000
-OFFLOAD_TRIGGER_CHARS = 12_000
-OFFLOAD_HEAD_LINES = 80
-OFFLOAD_TAIL_LINES = 60
+TOOL_RESULT_CHARS = 40_000
+OFFLOAD_TRIGGER_CHARS = 32_000
+OFFLOAD_HEAD_LINES = 100
+OFFLOAD_TAIL_LINES = 80
 MAX_TOOLS = 128
 MAX_RENDER_PAGES = 4
 MAX_IMAGE_BYTES = 1_500_000
@@ -657,7 +657,7 @@ class ToolSuite:
             "bash",
             "Run a bash command in the task container and return exit code and"
             " output. Each call starts in workdir; only filesystem state"
-            " persists. Bulky outputs (>12 KB) are saved to"
+            " persists. Bulky outputs (>32 KB) are saved to"
             " `/tmp/.ple_harness/obs/` with a head+tail preview."
             + (
                 " READ-ONLY REVIEW MODE: do not modify project deliverables."
