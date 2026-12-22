@@ -26,7 +26,7 @@ import tools as tools_mod
 
 PASS_RE = re.compile(r"^[\s*_`\"'.-]*PASS[\s*_`\"'.!-]*$", re.IGNORECASE)
 BLOCKER_RE = re.compile(r"\[BLOCKER\]", re.IGNORECASE)
-MAX_VERIFY_TURNS = 24
+MAX_VERIFY_TURNS = 16
 
 
 def is_pass(verdict: str) -> bool:
@@ -94,13 +94,17 @@ async def run_verification(
         f"{worker_summary}"
     )
   parts.append(
-      "Begin your independent, refute-by-default read-only audit now. Inspect"
-      " every deliverable on disk with `audit_deliverable` (including"
-      " `parity_paths` across companion files and `render_ifc=true` for `.ifc`),"
-      " check governing revisions and read-only MCP state, independently"
-      " recompute key physical checks in `serve_python`, and visually inspect"
-      " rendered pages/plots. Reply `PASS` if everything holds, otherwise list"
-      " concrete `[BLOCKER]` / `[MAJOR]` defects."
+      "Begin your independent, refute-by-default read-only audit now (you have"
+      f" {MAX_VERIFY_TURNS} turns — batch file reads into 1–2 scripts!)."
+      " (1) Run `audit_deliverable` on every deliverable (`parity_paths` across"
+      " companions, `render_ifc=true` for `.ifc`). (2) If the project has"
+      " engineering plan/detail PDFs or PNGs, visually inspect governing sheets"
+      " with `render_pdf`/`view_image` — NEVER sign off `PASS` from raw text"
+      " dumps alone! (3) Independently verify template unit scaling (`*_pct`),"
+      " that every addendum/survey/wage correction was applied inside formulas,"
+      " all hard physical/geometric/clearance gates (`G = 1`), and multi-zone"
+      " cost optimization (`O'`). Reply `PASS` only if everything holds;"
+      " otherwise list concrete `[BLOCKER]` / `[MAJOR]` defects."
   )
   runner.messages = [
       {"role": "system", "content": prompts.VERIFIER_SYSTEM},

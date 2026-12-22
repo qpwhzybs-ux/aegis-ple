@@ -33,25 +33,36 @@ import importlib.util, json, os, shutil, sys
 
 workdir = sys.argv[1]
 roots = []
-for candidate in (workdir, "/app", "/filesystem"):
+# Prefer /filesystem before /app so user project files always appear first
+for candidate in (workdir, "/filesystem", "/app"):
     if candidate and os.path.isdir(candidate):
         real = os.path.realpath(candidate)
         if real not in {os.path.realpath(r) for r in roots}:
             roots.append(candidate)
 
-SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache"}
+SKIP_DIRS = {
+    ".git", "__pycache__", "node_modules", ".venv", "venv", ".cache",
+    "mcp_servers", "verifiers", ".golden_snapshots", ".apps_data",
+}
 REV_TOKENS = ("rev", "superseded", "addendum", "final", "draft", "v1", "v2", "v3", "revised", "r1", "r2")
+DRAWING_TOKENS = ("plan", "sheet", "drawing", "section", "detail", "elev", "layout", "civil", "struct", "mep", "arch", "c-", "s-", "m-", "e-", "a-", "f-")
 
 files = []
 seen_real = set()
 ext_counts = {}
 rev_hits = []
 py_helpers = []
+template_files = []
+drawing_pdfs = []
 total_bytes = 0
 max_files = 400
 
 for root in roots:
     for dirpath, dirnames, filenames in os.walk(root):
+        # Skip internal MCP world runtime tree under /app/tools
+        if os.path.realpath(dirpath) == "/app":
+            if os.path.isdir("/app/tools/mcp_servers"):
+                dirnames[:] = [d for d in dirnames if d != "tools"]
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".ple_"))
         for fname in sorted(filenames):
             if fname.startswith("."):
@@ -69,11 +80,16 @@ for root in roots:
             total_bytes += size
             ext = os.path.splitext(fname)[1].lower() or "(none)"
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
+            low = fpath.lower()
+            fn_low = fname.lower()
             if ext == ".py":
                 py_helpers.append(fpath)
-            low = fpath.lower()
             if any(tok in low for tok in REV_TOKENS):
                 rev_hits.append(fpath)
+            if ext in (".xlsx", ".csv") and ("template" in low or "register" in fn_low or "estimate" in fn_low):
+                template_files.append(fpath)
+            if ext == ".pdf" and (size >= 250_000 or any(tok in fn_low for tok in DRAWING_TOKENS)):
+                drawing_pdfs.append((fpath, size))
             if len(files) < max_files:
                 files.append({"path": fpath, "size": size, "ext": ext})
 
@@ -90,6 +106,38 @@ bins = [
 ]
 installed_bins = [b for b in bins if shutil.which(b) is not None]
 
+# Zero-token schema preview of template workbooks (headers + sample values/formats)
+template_schemas = []
+if "openpyxl" in installed_pkgs and template_files:
+    import openpyxl
+    for tf in template_files[:6]:
+        if not tf.lower().endswith(".xlsx"):
+            continue
+        try:
+            wb = openpyxl.load_workbook(tf, data_only=False)
+            sheets_info = []
+            for sname in wb.sheetnames[:10]:
+                ws = wb[sname]
+                hdr = []
+                sample = []
+                for c in range(1, min(ws.max_column + 1, 16)):
+                    hv = ws.cell(1, c).value
+                    if hv is not None:
+                        hdr.append(str(hv)[:28])
+                    sv = ws.cell(2, c).value if ws.max_row >= 2 else None
+                    fmt = ws.cell(2, c).number_format if ws.max_row >= 2 else ""
+                    if sv is not None:
+                        sample.append(f"{str(hv)[:18]}={repr(sv)[:24]}[{fmt}]")
+                sheets_info.append({
+                    "sheet": sname,
+                    "shape": f"{ws.max_row}x{ws.max_column}",
+                    "headers": hdr[:14],
+                    "row2": sample[:8],
+                })
+            template_schemas.append({"path": tf, "sheets": sheets_info})
+        except Exception:
+            continue
+
 out = {
     "roots": roots,
     "file_count": sum(ext_counts.values()),
@@ -98,6 +146,8 @@ out = {
     "files": files,
     "rev_hits": rev_hits[:40],
     "py_helpers": py_helpers[:20],
+    "drawing_pdfs": [p for p, _ in sorted(drawing_pdfs, key=lambda x: -x[1])[:12]],
+    "template_schemas": template_schemas,
     "installed_pkgs": installed_pkgs,
     "installed_bins": installed_bins,
 }
@@ -133,6 +183,8 @@ def format_recon(data: dict[str, Any]) -> str:
   files = data.get("files") or []
   rev_hits = data.get("rev_hits") or []
   py_helpers = data.get("py_helpers") or []
+  drawing_pdfs = data.get("drawing_pdfs") or []
+  template_schemas = data.get("template_schemas") or []
   pkgs = data.get("installed_pkgs") or []
   bins = data.get("installed_bins") or []
 
@@ -172,6 +224,26 @@ def format_recon(data: dict[str, Any]) -> str:
         "- Provided Python scripts/helpers in workspace (inspect in Phase 1): "
         + ", ".join(py_helpers[:12])
     )
+  if drawing_pdfs:
+    lines.append(
+        "- Drawing/Plan PDFs detected (VISUAL INSPECTION MANDATORY via"
+        " `render_pdf(..., show_grid=True)` + zoom — never rely on raw"
+        " `pdftotext` alone!):"
+    )
+    for dp in drawing_pdfs[:10]:
+      lines.append(f"  - {dp}")
+  if template_schemas:
+    lines.append(
+        "- Workbook Template Schemas (match exact sheet names, column units"
+        " & `*_pct` number formats):"
+    )
+    for ts in template_schemas[:5]:
+      lines.append(f"  - `{ts['path']}`:")
+      for sh in (ts.get("sheets") or [])[:8]:
+        hdr_str = ", ".join(sh.get("headers") or [])
+        r2_str = "; ".join(sh.get("row2") or [])
+        row_note = f" | row2: {r2_str}" if r2_str else ""
+        lines.append(f"    - `{sh['sheet']}` ({sh['shape']}): [{hdr_str}]{row_note}"[:260])
   if rev_hits:
     lines.append(
         f"- Potential revision/superseded paths ({len(rev_hits)} shown —"

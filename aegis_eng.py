@@ -518,6 +518,7 @@ def _ifc_worker(
                   "id": shape.id,
                   "guid": getattr(elem, "GlobalId", str(shape.id)),
                   "type": etype,
+                  "object_type": getattr(elem, "ObjectType", "") or "",
                   "name": getattr(elem, "Name", "") or "",
                   "min": mn.tolist(),
                   "max": mx.tolist(),
@@ -549,6 +550,23 @@ def _ifc_worker(
           f"WARN: suspiciously huge model span ({np.max(span):.1f} m) — check"
           " mm vs m unit scaling!"
       )
+    # Per-class Z-elevation band summary (catches headroom / datum / soffit errors)
+    z_bands: dict[str, list[float]] = {}
+    z_counts: dict[str, int] = collections.Counter()
+    for a in aabbs:
+      cls_key = f"{a['type']}/{a['object_type']}" if a.get("object_type") else a["type"]
+      z_counts[cls_key] += 1
+      z0, z1 = float(a["min"][2]), float(a["max"][2])
+      if cls_key not in z_bands:
+        z_bands[cls_key] = [z0, z1]
+      else:
+        z_bands[cls_key][0] = min(z_bands[cls_key][0], z0)
+        z_bands[cls_key][1] = max(z_bands[cls_key][1], z1)
+    band_parts = [
+        f"{k}({z_counts[k]}):Z=[{z_bands[k][0]:.3f},{z_bands[k][1]:.3f}]m"
+        for k in sorted(z_bands)[:16]
+    ]
+    info.append("Z-elevation bands: " + "; ".join(band_parts))
 
   # 4. R-tree 3D AABB broadphase + exact overlap & clearance check
   # Exclude tiny touching tolerance (1 mm) for connected same-system MEP fittings
@@ -589,7 +607,7 @@ def _ifc_worker(
           # Ignore small junction overlap (<25mm) between two adjacent fittings/segments
           # of identical type unless they deeply interpenetrate
           min_pen = min(ox, oy, oz)
-          if a["type"] == b["type"] and min_pen < 0.025:
+          if a["type"] == b["type"] and a.get("object_type") == b.get("object_type") and min_pen < 0.025:
             continue
           hard_clashes.append(
               f"{a['type']}({a['name'] or a['id']}) x"
@@ -607,35 +625,72 @@ def _ifc_worker(
                 f" {b['type']}({b['name'] or b['id']}) dist={dist*1000:.0f}mm"
             )
 
-    # 5. MEP connectivity graph check (5mm endpoint proximity)
+    # 5. Per-service MEP connectivity & cross-service minimum separation check
     mep_items = [a for a in aabbs if any(t in a["type"] for t in mep_types)]
     if len(mep_items) >= 2:
-      g = nx.Graph()
-      for k in range(len(mep_items)):
-        g.add_node(k)
-      tol = 0.015  # 15mm connection tolerance
-      prop_m = rtree_index.Property()
-      prop_m.dimension = 3
-      midx = rtree_index.Index(properties=prop_m)
-      for k, it in enumerate(mep_items):
-        mn, mx = it["min"], it["max"]
-        midx.insert(k, (mn[0] - tol, mn[1] - tol, mn[2] - tol, mx[0] + tol, mx[1] + tol, mx[2] + tol))
-      for k, it in enumerate(mep_items):
-        mn, mx = it["min"], it["max"]
-        for m in midx.intersection((mn[0], mn[1], mn[2], mx[0], mx[1], mx[2])):
-          if m > k:
-            g.add_edge(k, m)
-      comps = list(nx.connected_components(g))
-      isolated = [mep_items[next(iter(c))] for c in comps if len(c) == 1]
-      info.append(
-          f"MEP connectivity: {len(mep_items)} distribution elements in"
-          f" {len(comps)} connected component(s), {len(isolated)} isolated"
-      )
-      if isolated and len(mep_items) >= 4:
-        warnings.append(
-            f"WARN: {len(isolated)} isolated/floating MEP element(s): "
-            + ", ".join(f"{x['type']}({x['name'] or x['id']})" for x in isolated[:6])
-        )
+      by_svc: dict[str, list[dict[str, Any]]] = {}
+      for it in mep_items:
+        svc = it.get("object_type") or it["type"]
+        by_svc.setdefault(svc, []).append(it)
+      tol = 0.015  # 15mm same-service connection tolerance
+      svc_summaries = []
+      for svc, items in sorted(by_svc.items()):
+        g = nx.Graph()
+        for k in range(len(items)):
+          g.add_node(k)
+        prop_m = rtree_index.Property()
+        prop_m.dimension = 3
+        midx = rtree_index.Index(properties=prop_m)
+        for k, it in enumerate(items):
+          mn, mx = it["min"], it["max"]
+          midx.insert(k, (mn[0] - tol, mn[1] - tol, mn[2] - tol, mx[0] + tol, mx[1] + tol, mx[2] + tol))
+        for k, it in enumerate(items):
+          mn, mx = it["min"], it["max"]
+          for m in midx.intersection((mn[0], mn[1], mn[2], mx[0], mx[1], mx[2])):
+            if m > k:
+              g.add_edge(k, m)
+        comps = list(nx.connected_components(g))
+        iso = sum(1 for c in comps if len(c) == 1)
+        svc_summaries.append(f"{svc}({len(items)} parts, {len(comps)} comp)")
+        if len(comps) > 1 and len(items) >= 3:
+          warnings.append(
+              f"WARN: MEP service {svc} has {len(comps)} disconnected"
+              f" component(s) ({iso} isolated)"
+          )
+      info.append("Per-service MEP connectivity: " + "; ".join(svc_summaries))
+
+      # Exact cross-service minimum separation (catches tight crossings like 13mm tray-vs-busway!)
+      svc_names = sorted(by_svc.keys())
+      if len(svc_names) >= 2:
+        pair_msgs = []
+        for si in range(len(svc_names)):
+          for sj in range(si + 1, len(svc_names)):
+            s1, s2 = svc_names[si], svc_names[sj]
+            best = None
+            for a in by_svc[s1]:
+              amn, amx = a["min"], a["max"]
+              for b in by_svc[s2]:
+                bmn, bmx = b["min"], b["max"]
+                dx = max(0.0, max(amn[0] - bmx[0], bmn[0] - amx[0]))
+                dy = max(0.0, max(amn[1] - bmx[1], bmn[1] - amx[1]))
+                dz = max(0.0, max(amn[2] - bmx[2], bmn[2] - amx[2]))
+                d3 = math.sqrt(dx * dx + dy * dy + dz * dz)
+                max_axis = max(dx, dy, dz)
+                if best is None or max_axis < best[0]:
+                  best = (max_axis, d3, dx, dy, dz, a["name"] or a["id"], b["name"] or b["id"])
+            if best is not None:
+              max_ax, d3, dx, dy, dz, na, nb = best
+              pair_msgs.append(
+                  f"{s1}<->{s2}: min_max_axis={max_ax*1000:.0f}mm"
+                  f" (dx={dx*1000:.0f},dy={dy*1000:.0f},dz={dz*1000:.0f}mm)"
+              )
+              if max_ax < 0.300:
+                warnings.append(
+                    f"WARN: tight cross-service separation {s1}({na}) vs"
+                    f" {s2}({nb}): dx={dx*1000:.0f}mm, dy={dy*1000:.0f}mm,"
+                    f" dz={dz*1000:.0f}mm (max-axis={max_ax*1000:.0f}mm < 300mm)"
+                )
+        info.append("Cross-service min separation: " + "; ".join(pair_msgs))
 
   if hard_clashes:
     issues.append(
