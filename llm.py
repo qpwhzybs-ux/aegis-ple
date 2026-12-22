@@ -1248,13 +1248,26 @@ class ConversationRunner:
           thinking_level=self.native_thinking_level
       )
     cfg = gtypes.GenerateContentConfig(**cfg_kwargs)
-    stream = await self.native_client.aio.models.generate_content_stream(
-        model=self.model,
-        contents=contents,
-        config=cfg,
-    )
+    try:
+      stream = await asyncio.wait_for(
+          self.native_client.aio.models.generate_content_stream(
+              model=self.model,
+              contents=contents,
+              config=cfg,
+          ),
+          timeout=240.0,
+      )
+    except asyncio.TimeoutError as exc:
+      raise StreamCut("native Gemini stream open timed out (>240s)") from exc
     usage_meta = None
-    async for chunk in stream:
+    ait = stream.__aiter__()
+    while True:
+      try:
+        chunk = await asyncio.wait_for(ait.__anext__(), timeout=240.0)
+      except StopAsyncIteration:
+        break
+      except asyncio.TimeoutError as exc:
+        raise StreamCut("native Gemini stream stalled (>240s idle)") from exc
       if chunk.usage_metadata:
         usage_meta = chunk.usage_metadata
       if not chunk.candidates:
@@ -1353,8 +1366,20 @@ class ConversationRunner:
       if tools_payload:
         kwargs["tools"] = tools_payload
         kwargs["tool_choice"] = tool_choice
-      stream = await self.client.chat.completions.create(**kwargs)
-      async for chunk in stream:
+      try:
+        stream = await asyncio.wait_for(
+            self.client.chat.completions.create(**kwargs), timeout=240.0
+        )
+      except asyncio.TimeoutError as exc:
+        raise StreamCut("OpenAI stream open timed out (>240s)") from exc
+      ait = stream.__aiter__()
+      while True:
+        try:
+          chunk = await asyncio.wait_for(ait.__anext__(), timeout=240.0)
+        except StopAsyncIteration:
+          break
+        except asyncio.TimeoutError as exc:
+          raise StreamCut("OpenAI stream stalled (>240s idle)") from exc
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
           continue
