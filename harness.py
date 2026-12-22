@@ -62,7 +62,7 @@ class Config:
   verify_share: float = 0.22
   compact_at_tokens: int = 620000
   max_output_tokens: int = 65536
-  max_active_images: int = 18
+  max_active_images: int = 120
   reasoning_effort: str = "auto"
   verify_effort: str = "auto"
 
@@ -90,7 +90,7 @@ class Config:
             1024, int(os.environ.get("AEGIS_MAX_OUTPUT_TOKENS", "65536"))
         ),
         max_active_images=max(
-            2, int(os.environ.get("AEGIS_MAX_ACTIVE_IMAGES", "18"))
+            2, int(os.environ.get("AEGIS_MAX_ACTIVE_IMAGES", "120"))
         ),
         reasoning_effort=os.environ.get("AEGIS_REASONING_EFFORT", "auto"),
         verify_effort=os.environ.get("AEGIS_VERIFY_EFFORT", "auto"),
@@ -113,7 +113,7 @@ class AegisHarness:
     self.finish_margin = (
         FINISH_MARGIN_SEC
         if left is None
-        else min(FINISH_MARGIN_SEC, max(left, 0.0) * 0.20)
+        else min(FINISH_MARGIN_SEC, max(left, 0.0) * 0.12)
     )
     self.suite = tools_mod.ToolSuite(
         session,
@@ -353,7 +353,7 @@ print(json.dumps(out))
           break
 
         left = self.session.time_left()
-        if left is not None and left < self.finish_margin + 90.0:
+        if left is not None and left < self.finish_margin + 45.0:
           await self.session.log(
               f"fix-{round_num}: skipped ({left:.0f}s left after review)"
           )
